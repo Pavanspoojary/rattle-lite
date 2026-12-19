@@ -3,3 +3,4 @@ pub mod MachO
 pub mod Executable
 pub mod Proofs
 pub mod Sandbox
+pub mod Memory
