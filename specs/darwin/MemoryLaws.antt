@@ -1,0 +1,61 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Universal (∀-quantified) heap lifecycle safety laws over all `HeapRegion` values.
+-- Proves UAF freedom, double-unmap freedom, and RW-only (no W+X) invariants universally.
+
+from RattleMac.darwin.Memory use HeapRegion, RegionState, can_access, can_unmap, is_rw_only, is_valid_mapped, mapped, unmapped
+from RattleMac.target.PageBudget use DARWIN_PAGE_SIZE, is_page_aligned
+from native.Bool use ltb
+from std.Bool use Bool, and-false, false, true, ◌&&◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- Transition representing `SYS_munmap` on any heap region.
+abbrev pub unmap_region : HeapRegion → HeapRegion
+unmap_region r = record r { state = unmapped; }
+
+abbrev region_align_ok : HeapRegion → Bool
+region_align_ok r =
+    ltb 0 r.size
+    && is_page_aligned DARWIN_PAGE_SIZE r.base
+    && is_page_aligned DARWIN_PAGE_SIZE r.size
+
+abbrev region_meta_ok : HeapRegion → Bool
+region_meta_ok r = region_align_ok r && is_rw_only r.prot
+
+abbrev state_code : RegionState → Type 0
+state_code unmapped = ⊥
+state_code mapped = Unit
+
+abbrev state_check : (p : Bool) (s : RegionState)
+    → s ≡ unmapped
+    → (p && (elim s [ | unmapped ↦ false | mapped ↦ true ])) ≡ false
+state_check p unmapped _ = and-false p
+state_check _ mapped e = elim (subst state_code e tt) [ ]
+
+-- For EVERY heap region `r`, once `r` is in state `unmapped`, `is_valid_mapped r` is ALWAYS `false`.
+pub unmapped_always_invalid : (r : HeapRegion)
+    → r.state ≡ unmapped
+    → is_valid_mapped r ≡ false
+unmapped_always_invalid r hs = state_check (region_meta_ok r) r.state hs
+
+-- After `unmap_region`, dereference is forbidden for ALL regions (rules out use-after-free).
+pub unmap_blocks_access : (r : HeapRegion) → can_access (unmap_region r) ≡ false
+unmap_blocks_access r = unmapped_always_invalid (unmap_region r) refl
+
+-- After `unmap_region`, a second unmap is forbidden for ALL regions (rules out double-free).
+pub unmap_blocks_double_unmap : (r : HeapRegion) → can_unmap (unmap_region r) ≡ false
+unmap_blocks_double_unmap r = unmapped_always_invalid (unmap_region r) refl
+
+-- Idempotence of unmap state transition: unmapping twice yields the same region.
+pub unmap_idempotent : (r : HeapRegion) → unmap_region (unmap_region r) ≡ unmap_region r
+unmap_idempotent _ = refl
+
+-- For EVERY heap region `r`, if `prot` is anything other than RW (`3`), `is_valid_mapped r` is `false`.
+pub non_rw_always_invalid : (r : HeapRegion)
+    → is_rw_only r.prot ≡ false
+    → is_valid_mapped r ≡ false
+non_rw_always_invalid r hp =
+    let hmeta : region_meta_ok r ≡ false
+      = ap (λ b. region_align_ok r && b) hp ∙ and-false (region_align_ok r)
+    in ap (λ b. b && elim r.state [ | unmapped ↦ false | mapped ↦ true ]) hmeta
