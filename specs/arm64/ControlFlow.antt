@@ -1,0 +1,39 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Verified control-flow, multiply, and AAPCS64 frame prologue/epilogue contracts.
+-- Extends `Encode.antt` to cover the looping `fact5` MIR lowering.
+
+from Prim.Native.Nat use ℕ
+from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, is_sp_aligned, is_usable_gpr
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+-- Three-register ALU guard (e.g., `MUL Xd, Xn, Xm`) blocks Darwin's reserved x18.
+abbrev pub valid_three_reg : (rd : ℕ) (rn : ℕ) (rm : ℕ) → Bool
+valid_three_reg rd rn rm = is_usable_gpr rd && is_usable_gpr rn && is_usable_gpr rm
+
+pub mul_x21_x19_x20_safe : valid_three_reg 21 19 20 ≡ true
+mul_x21_x19_x20_safe = refl
+
+pub mul_blocks_x18_rm : valid_three_reg 21 19 DARWIN_RESERVED_REG ≡ false
+mul_blocks_x18_rm = refl
+
+-- Exact verified ARMv8 encodings for `fact5` loop control-flow and 16-byte frame save/restore.
+pub enc_mul_x21_x19_x20 : ℕ
+enc_mul_x21_x19_x20 = 2601811573 -- 0x9B147E75: MUL x21, x19, x20
+
+pub enc_cmp_x19_1 : ℕ
+enc_cmp_x19_1 = 4043310719 -- 0xF100067F: CMP x19, #1
+
+pub enc_b_gt_2 : ℕ
+enc_b_gt_2 = 1409286220 -- 0x5400004C: B.GT +2 words
+
+pub enc_stp_fp_lr_16 : ℕ
+enc_stp_fp_lr_16 = 2847898621 -- 0xA9BF7BFD: STP x29, x30, [sp, #-16]!
+
+pub enc_ldp_fp_lr_16 : ℕ
+enc_ldp_fp_lr_16 = 2831252477 -- 0xA8C17BFD: LDP x29, x30, [sp], #16
+
+pub frame_16_is_aligned : is_sp_aligned 16 ≡ true
+frame_16_is_aligned = refl
