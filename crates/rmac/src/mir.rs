@@ -3,13 +3,15 @@
 // Copyright 2026 rattle-lite contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimal typed MIR subset, reference interpreter, ARM64 lowering, and AnTT proof emitter.
+//! Typed MIR subset with arithmetic, comparisons, branches, loops, stack slots,
+//! reference interpreter, 2-pass ARM64 baseline lowering, and AnTT proof emitter.
 
 use crate::arm64::{
-    check_gpr, enc_add_reg_x, enc_adr, enc_mov_reg_x, enc_movk_x, enc_movz_x, enc_sub_reg_x,
-    enc_svc_darwin, words_to_le_bytes,
+    Cond, check_gpr, enc_add_reg_x, enc_add_sp, enc_adr, enc_b, enc_b_cond, enc_cmp_imm_x,
+    enc_cmp_reg_x, enc_cset, enc_ldr_x_sp, enc_mov_reg_x, enc_movk_x, enc_movz_x, enc_mul_x,
+    enc_str_x_sp, enc_sub_imm_x, enc_sub_reg_x, enc_sub_sp, enc_svc_darwin, words_to_le_bytes,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Physical GPRs reserved for virtual registers (keeps x0..x2/x16 for Darwin ABI and avoids x18).
 pub const REG_POOL: [u32; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
@@ -19,6 +21,16 @@ pub enum MirOp {
     Const { dst: usize, value: u64 },
     Add { dst: usize, lhs: usize, rhs: usize },
     Sub { dst: usize, lhs: usize, rhs: usize },
+    SubImm { dst: usize, lhs: usize, imm: u16 },
+    Mul { dst: usize, lhs: usize, rhs: usize },
+    CmpEq { dst: usize, lhs: usize, rhs: usize },
+    CmpLt { dst: usize, lhs: usize, rhs: usize },
+    StoreSlot { src: usize, slot: usize },
+    LoadSlot { dst: usize, slot: usize },
+    Label { id: usize },
+    Jump { target: usize },
+    BranchIfGtImm { lhs: usize, imm: u16, target: usize },
+    BranchIfEqZero { lhs: usize, target: usize },
     Write { text: &'static str },
     Exit { src: usize },
 }
@@ -31,10 +43,38 @@ fn phys(vreg: usize) -> Result<u32, String> {
     Ok(reg)
 }
 
-pub fn interpret_mir(ops: &[MirOp]) -> Result<(Vec<u8>, u8), String> {
+fn stack_frame_bytes(ops: &[MirOp]) -> u16 {
+    let max_slot = ops
+        .iter()
+        .filter_map(|op| match *op {
+            MirOp::StoreSlot { slot, .. } | MirOp::LoadSlot { slot, .. } => Some(slot + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if max_slot == 0 {
+        0
+    } else {
+        // Round slot space (8 bytes/slot) up to AAPCS64 16-byte alignment.
+        ((max_slot * 8).div_ceil(16) * 16) as u16
+    }
+}
+
+pub fn interpret_mir(ops: &[MirOp], step_limit: usize) -> Result<(Vec<u8>, u8), String> {
+    let mut labels = BTreeMap::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if let MirOp::Label { id } = *op {
+            labels.insert(id, idx);
+        }
+    }
     let mut regs = [0u64; REG_POOL.len()];
+    let frame_bytes = stack_frame_bytes(ops) as usize;
+    let mut stack = vec![0u64; frame_bytes / 8];
     let mut out = Vec::new();
-    for op in ops {
+    let mut pc = 0usize;
+
+    for _ in 0..step_limit {
+        let op = ops.get(pc).ok_or("MIR fell off end without exit")?;
         match *op {
             MirOp::Const { dst, value } => {
                 phys(dst)?;
@@ -48,11 +88,52 @@ pub fn interpret_mir(ops: &[MirOp]) -> Result<(Vec<u8>, u8), String> {
                 phys(dst)?;
                 regs[dst] = regs[lhs].wrapping_sub(regs[rhs]);
             }
+            MirOp::SubImm { dst, lhs, imm } => {
+                phys(dst)?;
+                regs[dst] = regs[lhs].wrapping_sub(imm as u64);
+            }
+            MirOp::Mul { dst, lhs, rhs } => {
+                phys(dst)?;
+                regs[dst] = regs[lhs].wrapping_mul(regs[rhs]);
+            }
+            MirOp::CmpEq { dst, lhs, rhs } => {
+                phys(dst)?;
+                regs[dst] = u64::from(regs[lhs] == regs[rhs]);
+            }
+            MirOp::CmpLt { dst, lhs, rhs } => {
+                phys(dst)?;
+                regs[dst] = u64::from((regs[lhs] as i64) < (regs[rhs] as i64));
+            }
+            MirOp::StoreSlot { src, slot } => {
+                stack[slot] = regs[src];
+            }
+            MirOp::LoadSlot { dst, slot } => {
+                phys(dst)?;
+                regs[dst] = stack[slot];
+            }
+            MirOp::Label { .. } => {}
+            MirOp::Jump { target } => {
+                pc = *labels.get(&target).ok_or("unknown jump label")?;
+                continue;
+            }
+            MirOp::BranchIfGtImm { lhs, imm, target } => {
+                if (regs[lhs] as i64) > (imm as i64) {
+                    pc = *labels.get(&target).ok_or("unknown branch label")?;
+                    continue;
+                }
+            }
+            MirOp::BranchIfEqZero { lhs, target } => {
+                if regs[lhs] == 0 {
+                    pc = *labels.get(&target).ok_or("unknown branch label")?;
+                    continue;
+                }
+            }
             MirOp::Write { text } => out.extend_from_slice(text.as_bytes()),
             MirOp::Exit { src } => return Ok((out, (regs[src] & 0xFF) as u8)),
         }
+        pc += 1;
     }
-    Err("MIR program missing terminating exit op".to_string())
+    Err("MIR interpreter exceeded step limit".to_string())
 }
 
 pub struct LoweredMir {
@@ -60,16 +141,29 @@ pub struct LoweredMir {
     pub rodata: Vec<u8>,
     pub words: Vec<u32>,
     pub used_regs: Vec<u32>,
+    pub frame_bytes: u16,
     pub syscalls: Vec<&'static str>,
+}
+
+enum BranchPatch {
+    Uncond { idx: usize, target: usize },
+    Cond { idx: usize, cond: Cond, target: usize },
 }
 
 pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
     let mut words = Vec::new();
     let mut rodata = Vec::new();
-    let mut patches = Vec::new();
+    let mut adr_patches = Vec::new();
+    let mut br_patches = Vec::new();
+    let mut labels = BTreeMap::new();
     let mut regs_set: BTreeSet<u32> = [0, 1, 2, 16].into_iter().collect();
     let mut syscalls = Vec::new();
     let mut terminated = false;
+
+    let frame_bytes = stack_frame_bytes(ops);
+    if frame_bytes > 0 {
+        words.push(enc_sub_sp(frame_bytes)?);
+    }
 
     for op in ops {
         match *op {
@@ -94,13 +188,74 @@ pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
                 regs_set.extend([rd, rn, rm]);
                 words.push(enc_sub_reg_x(rd, rn, rm)?);
             }
+            MirOp::SubImm { dst, lhs, imm } => {
+                let (rd, rn) = (phys(dst)?, phys(lhs)?);
+                regs_set.extend([rd, rn]);
+                words.push(enc_sub_imm_x(rd, rn, imm)?);
+            }
+            MirOp::Mul { dst, lhs, rhs } => {
+                let (rd, rn, rm) = (phys(dst)?, phys(lhs)?, phys(rhs)?);
+                regs_set.extend([rd, rn, rm]);
+                words.push(enc_mul_x(rd, rn, rm)?);
+            }
+            MirOp::CmpEq { dst, lhs, rhs } => {
+                let (rd, rn, rm) = (phys(dst)?, phys(lhs)?, phys(rhs)?);
+                regs_set.extend([rd, rn, rm]);
+                words.push(enc_cmp_reg_x(rn, rm)?);
+                words.push(enc_cset(rd, Cond::Eq)?);
+            }
+            MirOp::CmpLt { dst, lhs, rhs } => {
+                let (rd, rn, rm) = (phys(dst)?, phys(lhs)?, phys(rhs)?);
+                regs_set.extend([rd, rn, rm]);
+                words.push(enc_cmp_reg_x(rn, rm)?);
+                words.push(enc_cset(rd, Cond::Lt)?);
+            }
+            MirOp::StoreSlot { src, slot } => {
+                let rt = phys(src)?;
+                regs_set.insert(rt);
+                words.push(enc_str_x_sp(rt, (slot * 8) as u16)?);
+            }
+            MirOp::LoadSlot { dst, slot } => {
+                let rt = phys(dst)?;
+                regs_set.insert(rt);
+                words.push(enc_ldr_x_sp(rt, (slot * 8) as u16)?);
+            }
+            MirOp::Label { id } => {
+                labels.insert(id, words.len());
+            }
+            MirOp::Jump { target } => {
+                br_patches.push(BranchPatch::Uncond { idx: words.len(), target });
+                words.push(0);
+            }
+            MirOp::BranchIfGtImm { lhs, imm, target } => {
+                let rn = phys(lhs)?;
+                regs_set.insert(rn);
+                words.push(enc_cmp_imm_x(rn, imm)?);
+                br_patches.push(BranchPatch::Cond {
+                    idx: words.len(),
+                    cond: Cond::Gt,
+                    target,
+                });
+                words.push(0);
+            }
+            MirOp::BranchIfEqZero { lhs, target } => {
+                let rn = phys(lhs)?;
+                regs_set.insert(rn);
+                words.push(enc_cmp_imm_x(rn, 0)?);
+                br_patches.push(BranchPatch::Cond {
+                    idx: words.len(),
+                    cond: Cond::Eq,
+                    target,
+                });
+                words.push(0);
+            }
             MirOp::Write { text } => {
                 let data = text.as_bytes();
                 let len = u16::try_from(data.len()).map_err(|_| "write exceeds 65535 bytes")?;
                 let off = rodata.len();
                 rodata.extend_from_slice(data);
                 words.push(enc_movz_x(0, 1, 0)?);
-                patches.push((words.len(), off));
+                adr_patches.push((words.len(), off));
                 words.push(0);
                 words.push(enc_movz_x(2, len, 0)?);
                 words.push(enc_movz_x(16, 4, 0)?);
@@ -113,13 +268,15 @@ pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
                 let rm = phys(src)?;
                 regs_set.insert(rm);
                 words.push(enc_mov_reg_x(0, rm)?);
+                if frame_bytes > 0 {
+                    words.push(enc_add_sp(frame_bytes)?);
+                }
                 words.push(enc_movz_x(16, 1, 0)?);
                 words.push(enc_svc_darwin());
                 if !syscalls.contains(&"exit") {
                     syscalls.push("exit");
                 }
                 terminated = true;
-                break;
             }
         }
     }
@@ -128,8 +285,21 @@ pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
         return Err("MIR program missing terminating exit op".to_string());
     }
 
+    // Pass 2: patch PC-relative branches and rodata ADR instructions.
+    for patch in br_patches {
+        match patch {
+            BranchPatch::Uncond { idx, target } => {
+                let dest = *labels.get(&target).ok_or("unknown jump label")?;
+                words[idx] = enc_b(dest as i32 - idx as i32)?;
+            }
+            BranchPatch::Cond { idx, cond, target } => {
+                let dest = *labels.get(&target).ok_or("unknown branch label")?;
+                words[idx] = enc_b_cond(cond, dest as i32 - idx as i32)?;
+            }
+        }
+    }
     let code_len = (words.len() * 4) as i32;
-    for (adr_idx, ro_off) in patches {
+    for (adr_idx, ro_off) in adr_patches {
         let delta = code_len + ro_off as i32 - (adr_idx * 4) as i32;
         words[adr_idx] = enc_adr(1, delta)?;
     }
@@ -139,6 +309,7 @@ pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
         rodata,
         words,
         used_regs: regs_set.into_iter().collect(),
+        frame_bytes,
         syscalls,
     })
 }
@@ -147,7 +318,7 @@ pub fn emit_mir_proof_antt(module_name: &str, lowered: &LoweredMir) -> String {
     let mut out = String::new();
     out.push_str("-- Generated by rattle-lite Rust MIR lowering (Apache-2.0)\n");
     out.push_str("from Prim.Native.Nat use ℕ\n");
-    out.push_str("from RattleMac.arm64.Subset use INSTR_BYTES, is_usable_gpr\n");
+    out.push_str("from RattleMac.arm64.Subset use INSTR_BYTES, is_sp_aligned, is_usable_gpr\n");
     out.push_str("from RattleMac.darwin.Executable use is_allowed_runtime_call\n");
     out.push_str("from RattleMac.darwin.Sysno use DarwinCall\n");
     out.push_str("from std.Bool use true\n");
@@ -159,6 +330,10 @@ pub fn emit_mir_proof_antt(module_name: &str, lowered: &LoweredMir) -> String {
         out.push_str(&format!("{w} ∷ "));
     }
     out.push_str("[]\n\npub fixed_width_a64 : INSTR_BYTES ≡ 4\nfixed_width_a64 = refl\n\n");
+    out.push_str(&format!(
+        "pub frame_sp_aligned : is_sp_aligned {} ≡ true\nframe_sp_aligned = refl\n\n",
+        lowered.frame_bytes
+    ));
     for r in &lowered.used_regs {
         out.push_str(&format!(
             "pub reg_x{r}_safe : is_usable_gpr {r} ≡ true\nreg_x{r}_safe = refl\n"
@@ -181,20 +356,49 @@ pub const ADD_EXIT_DEMO: &[MirOp] = &[
     MirOp::Exit { src: 2 },
 ];
 
+/// Real looping program using a 16-byte stack slot, MUL, CMP, B.GT, and SubImm:
+/// Computes `5! = 120`, stores/reloads result via stack slot 0, prints `"fact5-ok\n"`, exits 120.
+pub const FACT5_LOOP_DEMO: &[MirOp] = &[
+    MirOp::Const { dst: 0, value: 5 },   // n = 5
+    MirOp::Const { dst: 1, value: 1 },   // acc = 1
+    MirOp::Label { id: 0 },              // loop:
+    MirOp::Mul { dst: 1, lhs: 1, rhs: 0 },
+    MirOp::SubImm { dst: 0, lhs: 0, imm: 1 },
+    MirOp::BranchIfGtImm { lhs: 0, imm: 1, target: 0 },
+    MirOp::StoreSlot { src: 1, slot: 0 },
+    MirOp::LoadSlot { dst: 2, slot: 0 },
+    MirOp::Write { text: "fact5-ok\n" },
+    MirOp::Exit { src: 2 },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn add_exit_interpreter_and_lowering() {
-        let (stdout, code) = interpret_mir(ADD_EXIT_DEMO).unwrap();
+        let (stdout, code) = interpret_mir(ADD_EXIT_DEMO, 64).unwrap();
         assert_eq!(stdout, b"mir-ok\n");
         assert_eq!(code, 42);
 
         let lowered = lower_mir_to_arm64(ADD_EXIT_DEMO).unwrap();
         assert!(!lowered.used_regs.contains(&18));
+        assert_eq!(lowered.frame_bytes, 0);
         assert_eq!(lowered.syscalls, vec!["write", "exit"]);
-        let proof = emit_mir_proof_antt("add_exit", &lowered);
+    }
+
+    #[test]
+    fn fact5_loop_with_stack_slot_and_proof() {
+        let (stdout, code) = interpret_mir(FACT5_LOOP_DEMO, 128).unwrap();
+        assert_eq!(stdout, b"fact5-ok\n");
+        assert_eq!(code, 120);
+
+        let lowered = lower_mir_to_arm64(FACT5_LOOP_DEMO).unwrap();
+        assert!(!lowered.used_regs.contains(&18));
+        assert_eq!(lowered.frame_bytes, 16); // AAPCS64 16-byte aligned!
+        assert_eq!(lowered.syscalls, vec!["write", "exit"]);
+        let proof = emit_mir_proof_antt("fact5", &lowered);
+        assert!(proof.contains("frame_sp_aligned : is_sp_aligned 16 ≡ true"));
         assert!(proof.contains("call_write_allowed"));
         assert!(proof.contains("call_exit_allowed"));
     }
