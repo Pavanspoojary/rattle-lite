@@ -1,0 +1,49 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Round-trip encode/decode verification for baseline AArch64 instruction emitters.
+-- Proves emitted `MOVZ` and `ADD imm` words preserve exact destination register and immediate.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from RattleMac.arm64.Encode use enc_add_imm_x, enc_movz_x
+from native.Bool use eqb
+from std.Bool use Bool, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+-- Field decoders matching ARMv8-A A64 fixed 32-bit layouts.
+abbrev pub dec_rd : ℕ → ℕ
+dec_rd word = word % 32
+
+abbrev pub dec_rn : ℕ → ℕ
+dec_rn word = (word / 32) % 32
+
+abbrev pub dec_movz_imm16 : ℕ → ℕ
+dec_movz_imm16 word = (word / 32) % 65536
+
+abbrev pub dec_add_imm12 : ℕ → ℕ
+dec_add_imm12 word = (word / 1024) % 4096
+
+-- Composite check verifying `ADD Xd, Xn, #imm12` round-trips all three fields simultaneously.
+abbrev pub add_imm_roundtrips : (rd : ℕ) (rn : ℕ) (imm : ℕ) → Bool
+add_imm_roundtrips rd rn imm =
+    let w = enc_add_imm_x rd rn imm in
+    eqb (dec_rd w) rd && eqb (dec_rn w) rn && eqb (dec_add_imm12 w) imm
+
+-- Round-trip proofs over concrete baseline emissions.
+pub movz_x19_19_rd : dec_rd (enc_movz_x 19 19) ≡ 19
+movz_x19_19_rd = refl
+
+pub movz_x19_19_imm : dec_movz_imm16 (enc_movz_x 19 19) ≡ 19
+movz_x19_19_imm = refl
+
+pub movz_x0_42_roundtrip : dec_rd (enc_movz_x 0 42) ≡ 0
+movz_x0_42_roundtrip = refl
+
+pub movz_x0_42_imm : dec_movz_imm16 (enc_movz_x 0 42) ≡ 42
+movz_x0_42_imm = refl
+
+pub add_imm_0_19_1_ok : add_imm_roundtrips 0 19 1 ≡ true
+add_imm_0_19_1_ok = refl
+
+pub movz_x16_1_rd : dec_rd (enc_movz_x 16 1) ≡ 16
+movz_x16_1_rd = refl
