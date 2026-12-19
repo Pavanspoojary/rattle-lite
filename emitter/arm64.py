@@ -8,8 +8,12 @@ FP_REG = 29
 LR_REG = 30
 
 OP_MOVZ_X = 0xD2800000
+OP_MOVK_X = 0xF2800000
 OP_ADD_IMM_X = 0x91000000
+OP_ADD_REG_X = 0x8B000000
 OP_SUB_IMM_X = 0xD1000000
+OP_SUB_REG_X = 0xCB000000
+OP_ORR_REG_X = 0xAA000000
 OP_SVC_DARWIN = 0xD4001001
 OP_RET = 0xD65F03C0
 OP_ADR = 0x10000000
@@ -28,6 +32,38 @@ def enc_movz_x(rd: int, imm16: int, shift: int = 0) -> int:
         raise ValueError(f"invalid MOVZ shift: {shift}")
     hw = shift // 16
     return OP_MOVZ_X | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
+
+
+def enc_movk_x(rd: int, imm16: int, shift: int = 0) -> int:
+    """MOVK Xd, #imm16, LSL #shift (keep other bits)."""
+    check_gpr(rd)
+    if shift not in (0, 16, 32, 48):
+        raise ValueError(f"invalid MOVK shift: {shift}")
+    hw = shift // 16
+    return OP_MOVK_X | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
+
+
+def enc_add_reg_x(rd: int, rn: int, rm: int) -> int:
+    """ADD Xd, Xn, Xm (64-bit register add)."""
+    check_gpr(rd)
+    check_gpr(rn)
+    check_gpr(rm)
+    return OP_ADD_REG_X | (rm << 16) | (rn << 5) | rd
+
+
+def enc_sub_reg_x(rd: int, rn: int, rm: int) -> int:
+    """SUB Xd, Xn, Xm (64-bit register sub)."""
+    check_gpr(rd)
+    check_gpr(rn)
+    check_gpr(rm)
+    return OP_SUB_REG_X | (rm << 16) | (rn << 5) | rd
+
+
+def enc_mov_reg_x(rd: int, rm: int) -> int:
+    """MOV Xd, Xm (alias of ORR Xd, XZR, Xm)."""
+    check_gpr(rd)
+    check_gpr(rm)
+    return OP_ORR_REG_X | (rm << 16) | (31 << 5) | rd
 
 
 def enc_add_imm_x(rd: int, rn: int, imm12: int) -> int:
