@@ -64,6 +64,25 @@ fn run() -> Result<i32, String> {
             println!("emitted: {} ({} bytes)", out.display(), image.len());
             Ok(0)
         }
+        Some("emit-fact5") => {
+            let out = Path::new(args.get(2).ok_or("usage: rmac emit-fact5 <output> [proof.antt]")?);
+            let lowered = mir::lower_mir_to_arm64(mir::FACT5_LOOP_DEMO)?;
+            let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
+            write_exec(out, &image, true)?;
+            if let Some(proof_path) = args.get(3) {
+                let p = Path::new(proof_path);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::write(p, mir::emit_mir_proof_antt("fact5", &lowered))
+                    .map_err(|e| e.to_string())?;
+                println!("emitted proof: {}", p.display());
+            }
+            println!("emitted: {} ({} bytes)", out.display(), image.len());
+            Ok(0)
+        }
         Some("emit-add-exit") => {
             let out = Path::new(args.get(2).ok_or("usage: rmac emit-add-exit <output> [proof.antt]")?);
             let lowered = mir::lower_mir_to_arm64(mir::ADD_EXIT_DEMO)?;
@@ -133,7 +152,7 @@ fn run() -> Result<i32, String> {
             );
             Ok(if r.safe { 0 } else { 1 })
         }
-        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|gc|cache-check|cache-record|run-sandboxed|verify> ...".to_string()),
+        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|emit-fact5|gc|cache-check|cache-record|run-sandboxed|verify> ...".to_string()),
     }
 }
 
