@@ -10,19 +10,7 @@ from std.Bool use Bool, false, true
 -- Closed set of OS operations the Darwin runtime shim may invoke.
 -- Threading and wait/wake map to libSystem / Darwin primitives instead of Linux clone/futex.
 pub data DarwinCall : Type 0 where
-  exit
-  read
-  write
-  mmap
-  munmap
-  madvise
-  getrlimit
-  sigaction
-  bsdthread_create
-  bsdthread_terminate
-  ulock_wait
-  ulock_wake
-  mach_absolute_time : DarwinCall
+  exit read write mmap munmap madvise getrlimit sigaction bsdthread_create bsdthread_terminate ulock_wait ulock_wake mach_absolute_time : DarwinCall
 
 -- Calls permitted unconditionally for startup, stack limit inspection, SIGPIPE ignore, and exit.
 abbrev pub is_always_needed : DarwinCall → Bool
