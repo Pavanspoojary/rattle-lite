@@ -6,7 +6,9 @@ mod cache;
 mod gc;
 mod macho;
 mod mir;
+mod opt;
 mod sandbox;
+mod verify_antt;
 
 use std::fs;
 use std::path::Path;
@@ -83,9 +85,30 @@ fn run() -> Result<i32, String> {
             println!("emitted: {} ({} bytes)", out.display(), image.len());
             Ok(0)
         }
+        Some("emit-heap") => {
+            let out = Path::new(args.get(2).ok_or("usage: rmac emit-heap <output> [proof.antt]")?);
+            let opt_ops = opt::optimize_and_dce(mir::HEAP_ATOMIC_DEMO);
+            let lowered = mir::lower_mir_to_arm64(&opt_ops)?;
+            let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
+            write_exec(out, &image, true)?;
+            if let Some(proof_path) = args.get(3) {
+                let p = Path::new(proof_path);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::write(p, mir::emit_mir_proof_antt("heap_atomic", &lowered))
+                    .map_err(|e| e.to_string())?;
+                println!("emitted proof: {}", p.display());
+            }
+            println!("emitted: {} ({} bytes)", out.display(), image.len());
+            Ok(0)
+        }
         Some("emit-add-exit") => {
             let out = Path::new(args.get(2).ok_or("usage: rmac emit-add-exit <output> [proof.antt]")?);
-            let lowered = mir::lower_mir_to_arm64(mir::ADD_EXIT_DEMO)?;
+            let opt_ops = opt::optimize_and_dce(mir::ADD_EXIT_DEMO);
+            let lowered = mir::lower_mir_to_arm64(&opt_ops)?;
             let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
             write_exec(out, &image, true)?;
             if let Some(proof_path) = args.get(3) {
@@ -99,7 +122,7 @@ fn run() -> Result<i32, String> {
                     .map_err(|e| e.to_string())?;
                 println!("emitted proof: {}", p.display());
             }
-            println!("emitted: {} ({} bytes)", out.display(), image.len());
+            println!("emitted: {} ({} bytes, {} A64 words)", out.display(), image.len(), lowered.words.len());
             Ok(0)
         }
         Some("gc") => {
@@ -142,6 +165,19 @@ fn run() -> Result<i32, String> {
             std::io::stderr().write_all(&out.stderr).map_err(|e| e.to_string())?;
             Ok(out.status.code().unwrap_or(1))
         }
+        Some("verify-proofs") => {
+            let root = Path::new(args.get(2).ok_or("usage: rmac verify-proofs <root> <cache_dir> [theorem]")?);
+            let cache = Path::new(args.get(3).ok_or("usage: rmac verify-proofs <root> <cache_dir> [theorem]")?);
+            let theorem = args.get(4).map(String::as_str);
+            let antt_bin = std::env::var("ANTT_BIN").unwrap_or_else(|_| "antt".to_string());
+            let core_bin = std::env::var("ANTT_CORE_BIN").ok();
+            let rep = verify_antt::verify_project_proofs(root, cache, &antt_bin, core_bin.as_deref(), theorem)?;
+            println!(
+                "verified: cache_hit={} antt_ran={} core_ran={} digest={}",
+                rep.cache_hit, rep.antt_ran, rep.core_ran, rep.digest
+            );
+            Ok(0)
+        }
         Some("verify") => {
             let bin = Path::new(args.get(2).ok_or("usage: rmac verify <binary>")?);
             let raw = fs::read(bin).map_err(|e| e.to_string())?;
@@ -152,7 +188,7 @@ fn run() -> Result<i32, String> {
             );
             Ok(if r.safe { 0 } else { 1 })
         }
-        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|emit-fact5|gc|cache-check|cache-record|run-sandboxed|verify> ...".to_string()),
+        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|emit-fact5|emit-heap|gc|cache-check|cache-record|verify-proofs|run-sandboxed|verify> ...".to_string()),
     }
 }
 
