@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod arm64;
+mod cache;
 mod gc;
 mod macho;
 mod mir;
@@ -89,17 +90,41 @@ fn run() -> Result<i32, String> {
             println!("pruned: {count} entries ({bytes} bytes) | active_digest: {digest}");
             Ok(0)
         }
+        Some("cache-check") => {
+            let cache = Path::new(args.get(2).ok_or("usage: rmac cache-check <cache_dir> <root> <fn_name> <payload>")?);
+            let root = Path::new(args.get(3).ok_or("usage: rmac cache-check <cache_dir> <root> <fn_name> <payload>")?);
+            let fn_name = args.get(4).ok_or("usage: rmac cache-check <cache_dir> <root> <fn_name> <payload>")?;
+            let payload = args.get(5).ok_or("usage: rmac cache-check <cache_dir> <root> <fn_name> <payload>")?;
+            let digest = gc::compute_spec_digest(root)?;
+            if cache::has_verified_receipt(cache, &digest, fn_name, payload.as_bytes()) {
+                println!("hit: {fn_name} (skip re-prove)");
+                Ok(0)
+            } else {
+                println!("miss: {fn_name}");
+                Ok(1)
+            }
+        }
+        Some("cache-record") => {
+            let cache = Path::new(args.get(2).ok_or("usage: rmac cache-record <cache_dir> <root> <fn_name> <payload>")?);
+            let root = Path::new(args.get(3).ok_or("usage: rmac cache-record <cache_dir> <root> <fn_name> <payload>")?);
+            let fn_name = args.get(4).ok_or("usage: rmac cache-record <cache_dir> <root> <fn_name> <payload>")?;
+            let payload = args.get(5).ok_or("usage: rmac cache-record <cache_dir> <root> <fn_name> <payload>")?;
+            let digest = gc::compute_spec_digest(root)?;
+            let key = cache::record_verified_receipt(cache, &digest, fn_name, payload.as_bytes())?;
+            println!("recorded: {fn_name} ({key})");
+            Ok(0)
+        }
         Some("verify") => {
             let bin = Path::new(args.get(2).ok_or("usage: rmac verify <binary>")?);
             let raw = fs::read(bin).map_err(|e| e.to_string())?;
             let r = macho::inspect_macho(&raw)?;
             println!(
-                "safe: {}\nmagic_ok: {}\narm64_ok: {}\nhas_code_signature: {}\nwx_violations: {:?}\nunaligned_segments: {:?}",
-                r.safe, r.magic_ok, r.arm64_ok, r.has_code_signature, r.wx_violations, r.unaligned_segments
+                "safe: {}\nmagic_ok: {}\narm64_ok: {}\npie_ok: {}\npagezero_ok: {}\nhas_code_signature: {}\nwx_violations: {:?}\nunaligned_segments: {:?}",
+                r.safe, r.magic_ok, r.arm64_ok, r.pie_ok, r.pagezero_ok, r.has_code_signature, r.wx_violations, r.unaligned_segments
             );
             Ok(if r.safe { 0 } else { 1 })
         }
-        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|gc|verify> ...".to_string()),
+        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|gc|cache-check|cache-record|verify> ...".to_string()),
     }
 }
 
