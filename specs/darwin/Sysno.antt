@@ -1,0 +1,65 @@
+-- Copyright 2026 rattle-mac contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Minimal userspace Darwin syscall/runtime surface for `rattle-mac`.
+-- Replaces `X86User.Abi.Sysno` for single-process userspace programs (no kernel/VM emulation).
+
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+
+-- Closed set of OS operations the Darwin runtime shim may invoke.
+-- Threading and wait/wake map to libSystem / Darwin primitives instead of Linux clone/futex.
+pub data DarwinCall : Type 0 where
+  exit
+  read
+  write
+  mmap
+  munmap
+  madvise
+  getrlimit
+  sigaction
+  bsdthread_create
+  bsdthread_terminate
+  ulock_wait
+  ulock_wake
+  mach_absolute_time : DarwinCall
+
+-- Calls permitted unconditionally for startup, stack limit inspection, SIGPIPE ignore, and exit.
+abbrev pub is_always_needed : DarwinCall → Bool
+is_always_needed exit = true
+is_always_needed getrlimit = true
+is_always_needed sigaction = true
+is_always_needed _ = false
+
+-- Calls allowed to fulfill MIR memory, thread, and wait/wake operations.
+abbrev pub is_memory_call : DarwinCall → Bool
+is_memory_call mmap = true
+is_memory_call munmap = true
+is_memory_call madvise = true
+is_memory_call _ = false
+
+abbrev pub is_thread_call : DarwinCall → Bool
+is_thread_call bsdthread_create = true
+is_thread_call bsdthread_terminate = true
+is_thread_call ulock_wait = true
+is_thread_call ulock_wake = true
+is_thread_call _ = false
+
+-- BSD syscall class numbers on Darwin ARM64 (`SYS_*` encoded with class 2 << 24).
+abbrev pub bsd_class : ℕ
+bsd_class = 33554432
+
+abbrev pub bsd_sysno : DarwinCall → ℕ
+bsd_sysno exit = 33554433
+bsd_sysno read = 33554435
+bsd_sysno write = 33554436
+bsd_sysno sigaction = 33554478
+bsd_sysno madvise = 33554507
+bsd_sysno munmap = 33554505
+bsd_sysno getrlimit = 33554626
+bsd_sysno mmap = 33554629
+bsd_sysno bsdthread_create = 33554792
+bsd_sysno bsdthread_terminate = 33554793
+bsd_sysno ulock_wait = 33554947
+bsd_sysno ulock_wake = 33554948
+bsd_sysno mach_absolute_time = 0
