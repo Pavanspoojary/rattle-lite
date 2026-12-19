@@ -1,6 +1,8 @@
 pub mod Sysno
 pub mod MachO
+pub mod MachOLaws
 pub mod Executable
 pub mod Proofs
 pub mod Sandbox
 pub mod Memory
+pub mod MemoryLaws
