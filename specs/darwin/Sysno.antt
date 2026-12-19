@@ -26,6 +26,11 @@ is_memory_call munmap = true
 is_memory_call madvise = true
 is_memory_call _ = false
 
+abbrev pub is_io_call : DarwinCall → Bool
+is_io_call read = true
+is_io_call write = true
+is_io_call _ = false
+
 abbrev pub is_thread_call : DarwinCall → Bool
 is_thread_call bsdthread_create = true
 is_thread_call bsdthread_terminate = true
