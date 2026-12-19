@@ -1,0 +1,55 @@
+-- Copyright 2026 rattle-mac contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Minimal 64-bit ARM64 Mach-O segment model and W^X safety predicate.
+-- Mirrors upstream `HasNoWritableCode` in `refinement/linux/specs/Executable.antt`.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+-- Mach-O 64-bit magic (`MH_MAGIC_64`) and CPU type (`CPU_TYPE_ARM64`).
+abbrev pub MH_MAGIC_64 : ℕ
+MH_MAGIC_64 = 4277009103
+
+abbrev pub CPU_TYPE_ARM64 : ℕ
+CPU_TYPE_ARM64 = 16777228
+
+-- Minimal description of a loadable Mach-O segment (`LC_SEGMENT_64`).
+pub record Segment : Type 0 where
+  pub vmaddr : ℕ
+  pub vmsize : ℕ
+  pub readable : Bool
+  pub writable : Bool
+  pub executable : Bool
+
+-- Abstract parsed Mach-O image header and segments.
+pub record MachO : Type 0 where
+  pub magic : ℕ
+  pub cputype : ℕ
+  pub segments : List Segment
+  pub has_code_signature : Bool
+
+abbrev pub all_segments : List Segment → (Segment → Bool) → Bool
+all_segments [] _ = true
+all_segments (seg ∷ rest) pred = pred seg && all_segments rest pred
+
+-- No segment may be both writable and executable (W^X).
+abbrev pub is_not_wx : Segment → Bool
+is_not_wx seg = not (seg.writable && seg.executable)
+
+-- Darwin arm64 requires valid header, ARM64 slice, no W+X segments, and ad-hoc code signature.
+abbrev pub is_safe_macho : MachO → Bool
+is_safe_macho img =
+    eqb img.magic MH_MAGIC_64
+    && eqb img.cputype CPU_TYPE_ARM64
+    && img.has_code_signature
+    && all_segments img.segments is_not_wx
+
+-- Empty segment check helper for proofs over freshly assembled binaries.
+abbrev pub is_rx_text : Segment → Bool
+is_rx_text seg = seg.readable && not seg.writable && seg.executable
+
+abbrev pub is_rw_data : Segment → Bool
+is_rw_data seg = seg.readable && seg.writable && not seg.executable
