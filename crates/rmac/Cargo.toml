@@ -1,0 +1,14 @@
+[package]
+name = "rmac"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Zero-dependency ARM64 Mach-O baseline emitter and verifier for rattle-lite"
+
+# Zero external dependencies: std only.
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 0
+overflow-checks = true
