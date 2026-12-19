@@ -5,12 +5,11 @@
 -- Mirrors upstream `rattle/compiler/backend/refinement/linux/specs/Executable.antt`
 -- without pulling in `x86-model` or Linux kernel internals.
 
-from Prim.Native.Nat use ℕ
 from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, INSTR_BYTES, is_sp_aligned, is_usable_gpr
 from RattleMac.darwin.MachO use MachO, is_safe_macho
 from RattleMac.darwin.Sysno use DarwinCall, is_always_needed, is_memory_call, is_thread_call
 from RattleMac.target.PageBudget use RuntimeConfig, is_page_aligned
-from std.Bool use Bool, true, ◌||◌
+from std.Bool use Bool, false, true, ◌||◌
 from std.Path use ◌≡◌
 
 -- A Darwin runtime call is allowed when required unconditionally or tied to memory/thread ops.
