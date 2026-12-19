@@ -247,6 +247,8 @@ pub struct MachOReport {
     pub safe: bool,
     pub magic_ok: bool,
     pub arm64_ok: bool,
+    pub pie_ok: bool,
+    pub pagezero_ok: bool,
     pub has_code_signature: bool,
     pub wx_violations: Vec<String>,
     pub unaligned_segments: Vec<String>,
@@ -297,8 +299,10 @@ pub fn inspect_macho(raw: &[u8]) -> Result<MachOReport, String> {
     let magic = read_u32_le(data, 0)?;
     let cputype = read_u32_le(data, 4)?;
     let ncmds = read_u32_le(data, 16)? as usize;
+    let header_flags = read_u32_le(data, 24)?;
     let mut off = 32usize;
     let mut has_sig = false;
+    let mut pagezero_ok = false;
     let mut wx = Vec::new();
     let mut unaligned = Vec::new();
 
@@ -316,6 +320,9 @@ pub fn inspect_macho(raw: &[u8]) -> Result<MachOReport, String> {
             let vmsize = read_u64_le(data, off + 32)?;
             let maxprot = read_u32_le(data, off + 56)?;
             let initprot = read_u32_le(data, off + 60)?;
+            if name == "__PAGEZERO" && vmaddr == 0 && vmsize > 0 && initprot == 0 && maxprot == 0 {
+                pagezero_ok = true;
+            }
             let init_wx = (initprot & VM_PROT_WRITE) != 0 && (initprot & VM_PROT_EXECUTE) != 0;
             let max_wx = (maxprot & VM_PROT_WRITE) != 0 && (maxprot & VM_PROT_EXECUTE) != 0;
             if init_wx || max_wx {
@@ -332,13 +339,37 @@ pub fn inspect_macho(raw: &[u8]) -> Result<MachOReport, String> {
 
     let magic_ok = magic == MH_MAGIC_64;
     let arm64_ok = cputype == CPU_TYPE_ARM64;
-    let safe = magic_ok && arm64_ok && has_sig && wx.is_empty() && unaligned.is_empty();
+    let pie_ok = (header_flags & MH_PIE) != 0;
+    let safe = magic_ok
+        && arm64_ok
+        && pie_ok
+        && pagezero_ok
+        && has_sig
+        && wx.is_empty()
+        && unaligned.is_empty();
     Ok(MachOReport {
         safe,
         magic_ok,
         arm64_ok,
+        pie_ok,
+        pagezero_ok,
         has_code_signature: has_sig,
         wx_violations: wx,
         unaligned_segments: unaligned,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emitted_image_passes_hardening_except_signature() {
+        let code = crate::arm64::build_exit_program(42).unwrap();
+        let img = build_macho_arm64(&code, &[]).unwrap();
+        let r = inspect_macho(&img).unwrap();
+        assert!(r.magic_ok && r.arm64_ok && r.pie_ok && r.pagezero_ok);
+        assert!(r.wx_violations.is_empty() && r.unaligned_segments.is_empty());
+        assert!(!r.has_code_signature); // attached by `codesign` on macOS
+    }
 }
