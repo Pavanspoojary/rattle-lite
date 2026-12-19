@@ -14,10 +14,33 @@ const OP_ADD_IMM_X: u32 = 0x9100_0000;
 const OP_ADD_REG_X: u32 = 0x8B00_0000;
 const OP_SUB_IMM_X: u32 = 0xD100_0000;
 const OP_SUB_REG_X: u32 = 0xCB00_0000;
+const OP_MUL_X: u32 = 0x9B00_7C00; // MADD Xd, Xn, Xm, XZR
+const OP_CMP_REG_X: u32 = 0xEB00_001F; // SUBS XZR, Xn, Xm
+const OP_CMP_IMM_X: u32 = 0xF100_001F; // SUBS XZR, Xn, #imm12
 const OP_ORR_REG_X: u32 = 0xAA00_0000;
+const OP_B: u32 = 0x1400_0000;
+const OP_BL: u32 = 0x9400_0000;
+const OP_B_COND: u32 = 0x5400_0000;
+const OP_STP_PRE_X: u32 = 0xA980_0000; // STP Xt1, Xt2, [SP, #imm]!
+const OP_LDP_POST_X: u32 = 0xA8C0_0000; // LDP Xt1, Xt2, [SP], #imm
+const OP_STR_X_UOFF: u32 = 0xF900_0000;
+const OP_LDR_X_UOFF: u32 = 0xF940_0000;
+const OP_CSINC_XZR: u32 = 0x9A9F_07E0; // CSET Xd, cond (with inverted cond)
 const OP_SVC_DARWIN: u32 = 0xD400_1001;
 const OP_RET: u32 = 0xD65F_03C0;
 const OP_ADR: u32 = 0x1000_0000;
+
+/// ARMv8-A condition codes.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cond {
+    Eq = 0b0000,
+    Ne = 0b0001,
+    Ge = 0b1010,
+    Lt = 0b1011,
+    Gt = 0b1100,
+    Le = 0b1101,
+}
 
 pub fn check_gpr(reg: u32) -> Result<(), String> {
     if reg > 30 || reg == DARWIN_RESERVED_REG {
@@ -62,6 +85,93 @@ pub fn enc_sub_reg_x(rd: u32, rn: u32, rm: u32) -> Result<u32, String> {
     check_gpr(rn)?;
     check_gpr(rm)?;
     Ok(OP_SUB_REG_X | (rm << 16) | (rn << 5) | rd)
+}
+
+pub fn enc_sub_imm_x(rd: u32, rn: u32, imm12: u16) -> Result<u32, String> {
+    check_gpr(rd)?;
+    check_gpr(rn)?;
+    Ok(OP_SUB_IMM_X | (((imm12 & 0x0FFF) as u32) << 10) | (rn << 5) | rd)
+}
+
+pub fn enc_mul_x(rd: u32, rn: u32, rm: u32) -> Result<u32, String> {
+    check_gpr(rd)?;
+    check_gpr(rn)?;
+    check_gpr(rm)?;
+    Ok(OP_MUL_X | (rm << 16) | (rn << 5) | rd)
+}
+
+pub fn enc_cmp_reg_x(rn: u32, rm: u32) -> Result<u32, String> {
+    check_gpr(rn)?;
+    check_gpr(rm)?;
+    Ok(OP_CMP_REG_X | (rm << 16) | (rn << 5))
+}
+
+pub fn enc_cmp_imm_x(rn: u32, imm12: u16) -> Result<u32, String> {
+    check_gpr(rn)?;
+    Ok(OP_CMP_IMM_X | (((imm12 & 0x0FFF) as u32) << 10) | (rn << 5))
+}
+
+pub fn enc_b(word_offset: i32) -> Result<u32, String> {
+    if !(-(1 << 25)..(1 << 25)).contains(&word_offset) {
+        return Err(format!("B offset out of range: {word_offset}"));
+    }
+    Ok(OP_B | ((word_offset as u32) & 0x03FF_FFFF))
+}
+
+pub fn enc_bl(word_offset: i32) -> Result<u32, String> {
+    if !(-(1 << 25)..(1 << 25)).contains(&word_offset) {
+        return Err(format!("BL offset out of range: {word_offset}"));
+    }
+    Ok(OP_BL | ((word_offset as u32) & 0x03FF_FFFF))
+}
+
+pub fn enc_b_cond(cond: Cond, word_offset: i32) -> Result<u32, String> {
+    if !(-(1 << 18)..(1 << 18)).contains(&word_offset) {
+        return Err(format!("B.cond offset out of range: {word_offset}"));
+    }
+    Ok(OP_B_COND | (((word_offset as u32) & 0x0007_FFFF) << 5) | (cond as u32))
+}
+
+pub fn enc_cset(rd: u32, cond: Cond) -> Result<u32, String> {
+    check_gpr(rd)?;
+    let inv = (cond as u32) ^ 1;
+    Ok(OP_CSINC_XZR | (inv << 12) | rd)
+}
+
+/// Prologue pair save: `STP X29, X30, [SP, #-frame]!` (16-byte aligned frame in 16..=504).
+pub fn enc_stp_fp_lr(frame_bytes: u16) -> Result<u32, String> {
+    if frame_bytes == 0 || !frame_bytes.is_multiple_of(16) || frame_bytes > 504 {
+        return Err(format!("invalid prologue frame size: {frame_bytes}"));
+    }
+    let imm7 = ((-(frame_bytes as i32) / 8) as u32) & 0x7F;
+    Ok(OP_STP_PRE_X | (imm7 << 15) | (30 << 10) | (SP_REG << 5) | 29)
+}
+
+/// Epilogue pair restore: `LDP X29, X30, [SP], #frame` (16-byte aligned frame in 16..=504).
+pub fn enc_ldp_fp_lr(frame_bytes: u16) -> Result<u32, String> {
+    if frame_bytes == 0 || !frame_bytes.is_multiple_of(16) || frame_bytes > 504 {
+        return Err(format!("invalid epilogue frame size: {frame_bytes}"));
+    }
+    let imm7 = ((frame_bytes as u32) / 8) & 0x7F;
+    Ok(OP_LDP_POST_X | (imm7 << 15) | (30 << 10) | (SP_REG << 5) | 29)
+}
+
+pub fn enc_str_x_sp(rt: u32, byte_offset: u16) -> Result<u32, String> {
+    check_gpr(rt)?;
+    if !byte_offset.is_multiple_of(8) || byte_offset > 32760 {
+        return Err(format!("invalid SP store offset: {byte_offset}"));
+    }
+    let imm12 = (byte_offset / 8) as u32;
+    Ok(OP_STR_X_UOFF | (imm12 << 10) | (SP_REG << 5) | rt)
+}
+
+pub fn enc_ldr_x_sp(rt: u32, byte_offset: u16) -> Result<u32, String> {
+    check_gpr(rt)?;
+    if !byte_offset.is_multiple_of(8) || byte_offset > 32760 {
+        return Err(format!("invalid SP load offset: {byte_offset}"));
+    }
+    let imm12 = (byte_offset / 8) as u32;
+    Ok(OP_LDR_X_UOFF | (imm12 << 10) | (SP_REG << 5) | rt)
 }
 
 pub fn enc_sub_sp(imm12: u16) -> Result<u32, String> {
@@ -192,5 +302,17 @@ mod tests {
             assert_eq!((a >> 5) & 0x1F, 19);
             assert_eq!((a >> 10) & 0x0FFF, 17);
         }
+    }
+
+    #[test]
+    fn control_flow_and_frame_encodings() {
+        assert_eq!(enc_mul_x(21, 19, 20).unwrap(), 0x9B14_7E75);
+        assert_eq!(enc_cmp_imm_x(19, 1).unwrap(), 0xF100_067F);
+        assert_eq!(enc_b(-4).unwrap(), 0x17FF_FFFC);
+        assert_eq!(enc_b_cond(Cond::Gt, 2).unwrap(), 0x5400_004C);
+        assert_eq!(enc_stp_fp_lr(16).unwrap(), 0xA9BF_7BFD);
+        assert_eq!(enc_ldp_fp_lr(16).unwrap(), 0xA8C1_7BFD);
+        assert!(enc_stp_fp_lr(24).is_err()); // must be 16-byte aligned
+        assert!(enc_mul_x(18, 0, 1).is_err()); // x18 blocked
     }
 }
