@@ -1,0 +1,55 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Universal (∀-quantified) ARMv8-A acquire-release concurrency and x18-exclusion laws.
+
+from Prim.Native.Nat use ℕ
+from RattleMac.arm64.Concurrency use MemOrder, acq_rel, acquire, relaxed, release, synchronizes_with, valid_atomic_pair
+from RattleMac.arm64.ControlFlow use valid_three_reg
+from RattleMac.arm64.Encode use valid_two_reg
+from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, is_usable_gpr
+from std.Bool use and-false, false, true, ◌&&◌
+from std.Path use ap, refl, ◌≡◌
+
+-- For EVERY reader order, a relaxed write NEVER establishes happens-before synchronization.
+pub relaxed_writer_never_syncs : (reader : MemOrder) → synchronizes_with relaxed reader ≡ false
+relaxed_writer_never_syncs relaxed = refl
+relaxed_writer_never_syncs acquire = refl
+relaxed_writer_never_syncs release = refl
+relaxed_writer_never_syncs acq_rel = refl
+
+-- For EVERY writer order, a relaxed read NEVER establishes happens-before synchronization.
+pub relaxed_reader_never_syncs : (writer : MemOrder) → synchronizes_with writer relaxed ≡ false
+relaxed_reader_never_syncs relaxed = refl
+relaxed_reader_never_syncs acquire = refl
+relaxed_reader_never_syncs release = refl
+relaxed_reader_never_syncs acq_rel = refl
+
+-- `acq_rel` synchronizes with every acquiring reader (`acquire` or `acq_rel`).
+pub acq_rel_syncs_acq : synchronizes_with acq_rel acquire ≡ true
+acq_rel_syncs_acq = refl
+
+pub acq_rel_syncs_acq_rel : synchronizes_with acq_rel acq_rel ≡ true
+acq_rel_syncs_acq_rel = refl
+
+-- Darwin platform register x18 is rejected for EVERY partner register in 2-reg, 3-reg, and atomic ops.
+pub x18_two_reg_lhs : (rn : ℕ) → valid_two_reg DARWIN_RESERVED_REG rn ≡ false
+x18_two_reg_lhs _ = refl
+
+pub x18_two_reg_rhs : (rd : ℕ) → valid_two_reg rd DARWIN_RESERVED_REG ≡ false
+x18_two_reg_rhs rd = and-false (is_usable_gpr rd)
+
+pub x18_three_reg_rd : (rn rm : ℕ) → valid_three_reg DARWIN_RESERVED_REG rn rm ≡ false
+x18_three_reg_rd _ _ = refl
+
+pub x18_three_reg_rn : (rd rm : ℕ) → valid_three_reg rd DARWIN_RESERVED_REG rm ≡ false
+x18_three_reg_rn rd rm = ap (λ b. b && is_usable_gpr rm) (and-false (is_usable_gpr rd))
+
+pub x18_three_reg_rm : (rd rn : ℕ) → valid_three_reg rd rn DARWIN_RESERVED_REG ≡ false
+x18_three_reg_rm rd rn = and-false (is_usable_gpr rd && is_usable_gpr rn)
+
+pub x18_atomic_lhs : (rn : ℕ) → valid_atomic_pair DARWIN_RESERVED_REG rn ≡ false
+x18_atomic_lhs _ = refl
+
+pub x18_atomic_rhs : (rt : ℕ) → valid_atomic_pair rt DARWIN_RESERVED_REG ≡ false
+x18_atomic_rhs rt = and-false (is_usable_gpr rt)
