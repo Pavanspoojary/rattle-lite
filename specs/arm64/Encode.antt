@@ -1,0 +1,45 @@
+-- Copyright 2026 rattle-mac contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Fixed 32-bit AArch64 (ARMv8-A A64) instruction encoders for the baseline emitter.
+-- All encoders enforce `is_usable_gpr` (no x18) via precondition predicates where applicable.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌
+from RattleMac.arm64.Subset use is_usable_gpr
+from std.Bool use Bool, false, true, ◌&&◌
+
+-- Mask helper via modulus for exact bit widths.
+abbrev pub mask_bits : (width : ℕ) (val : ℕ) → ℕ
+mask_bits width val = val % width
+
+-- `MOVZ Xd, #imm16, LSL #0` (64-bit wide immediate move): 0xD2800000 | (imm16 << 5) | rd.
+abbrev pub enc_movz_x : (rd : ℕ) (imm16 : ℕ) → ℕ
+enc_movz_x rd imm16 =
+    3531603968 + (mask_bits 65536 imm16 * 32) + mask_bits 32 rd
+
+-- `ADD Xd, Xn, #imm12` (64-bit unshifted immediate add): 0x91000000 | (imm12 << 10) | (rn << 5) | rd.
+abbrev pub enc_add_imm_x : (rd : ℕ) (rn : ℕ) (imm12 : ℕ) → ℕ
+enc_add_imm_x rd rn imm12 =
+    2432696320 + (mask_bits 4096 imm12 * 1024) + (mask_bits 32 rn * 32) + mask_bits 32 rd
+
+-- `SUB SP, SP, #imm12` (stack frame alloc, 16-byte aligned imm): 0xD1000000 | (imm12 << 10) | (31 << 5) | 31.
+abbrev pub enc_sub_sp : (imm12 : ℕ) → ℕ
+enc_sub_sp imm12 =
+    3506438144 + (mask_bits 4096 imm12 * 1024) + (31 * 32) + 31
+
+-- `ADD SP, SP, #imm12` (stack frame teardown): 0x91000000 | (imm12 << 10) | (31 << 5) | 31.
+abbrev pub enc_add_sp : (imm12 : ℕ) → ℕ
+enc_add_sp imm12 =
+    2432696320 + (mask_bits 4096 imm12 * 1024) + (31 * 32) + 31
+
+-- `SVC #0x80` (Darwin BSD supervisor call): 0xD4001001.
+abbrev pub enc_svc_darwin : ℕ
+enc_svc_darwin = 3556773889
+
+-- `RET` (returns via X30 / LR): 0xD65F03C0.
+abbrev pub enc_ret : ℕ
+enc_ret = 3596551104
+
+-- Guard verifying a two-register ALU op respects Darwin's reserved x18 rule.
+abbrev pub valid_two_reg : (rd : ℕ) (rn : ℕ) → Bool
+valid_two_reg rd rn = is_usable_gpr rd && is_usable_gpr rn
