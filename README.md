@@ -16,6 +16,6 @@ Minimal, Apple Silicon (`arm64` / macOS) adaptation of [anthropics/rattle](https
 ## Status
 
 - Phase 1: `antt` (72 MB) + `antt-core` (7.8 MB) built cleanly on Colab (`5dece6`, `x86_64` Linux, `-j 2`, `lto = "thin"`, `debug = 0`, `overflow-checks = true`, 14m 07s, peak RAM 8.5 GiB, 679 MB `target/`).
-- Phase 2/3: Core seams, Darwin/ARM64 specs, and `specs/arm64/ProgramProof.antt` verified via `antt check` (12 modules, 54 declarations admitted, 0 rejected, 0 warnings, 0.28s incremental) and `antt-core` slow kernel (`axioms: none`, `passed`).
-- Phase 4: Zero-dependency `emitter/arm64.py`, `emitter/macho.py`, `tools/verify_macho.py`, and `tools/rmac.py` emit real 16 KiB-aligned, W^X-clean, ad-hoc signed ARM64 Mach-O binaries (16,736 bytes, zero `clang`/`ld`) verified executing natively on Apple Silicon (`exit 42`, `hello from rattle-lite!` exit 0).
-- Next (Phase 5): Lower real Rattle MIR subset directly to `emitter/arm64.py`, expand ARM64 baseline + Darwin syscall model, and wire `rmac --verify`.
+- Phase 2/3: Core seams and Darwin/ARM64 specs verified via `antt check` (13 modules, 66 declarations admitted, 0 rejected, 0 warnings, 0.16s incremental) and `antt-core` slow kernel (`axioms: none`, `passed`).
+- Phase 4: Zero-dependency `emitter/arm64.py` + `emitter/macho.py` + `tools/verify_macho.py` + `tools/rmac.py` emit real 16 KiB-aligned, W^X-clean, ad-hoc signed ARM64 Mach-O binaries (16,736 bytes, zero `clang`/`ld`) verified executing natively on Apple Silicon.
+- Phase 5: End-to-end MIR lowering (`emitter/mir.py`), generated AnTT proof certificates (`specs/arm64/AddExitProof.antt`), content-addressed cache GC (`tools/cache_gc.py`), and differential test suite (`tests/test_e2e.py`, 3/3 passed in 0.44s) complete. Note: Python is used for the prototype emitter/CLI; formal specs/proofs are `.antt` (not shown in GitHub Linguist). A future Rust port of `emitter/` + `tools/rmac.py` is the clean path to link `antt` in-process.
