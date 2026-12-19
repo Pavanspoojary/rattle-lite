@@ -4,9 +4,9 @@
 -- Minimal EL0 AArch64 subset contract for the `arm64` baseline backend.
 -- Fixed 32-bit instruction encoding simplifies formal decoding compared to x86-64.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
 from native.Bool use eqb, ltb
-from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Bool use Bool, not, true, ◌&&◌
 
 -- Fixed instruction width in bytes (ARMv8-A A64).
 abbrev pub INSTR_BYTES : ℕ
@@ -33,17 +33,7 @@ is_usable_gpr reg = ltb reg 31 && not (eqb reg DARWIN_RESERVED_REG)
 
 -- Instruction families needed by the verified baseline backend (no full SIMD/SVE/system ops).
 pub data InstClass : Type 0 where
-  alu_imm
-  alu_reg
-  mov_wide
-  load_store
-  load_store_pair
-  atomic_ldar_stlr
-  branch
-  branch_cond
-  call_bl
-  ret_blr
-  svc_darwin : InstClass
+  alu_imm alu_reg mov_wide load_store load_store_pair atomic_ldar_stlr branch branch_cond call_bl ret_blr svc_darwin : InstClass
 
 -- Only EL0 userspace baseline instructions are permitted in generated code.
 abbrev pub is_baseline_allowed : InstClass → Bool
