@@ -1,0 +1,56 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal ARMv8-A acquire-release concurrency contract matching `crates/rmac/src/arm64.rs`.
+-- Verified against `clang -x assembler` for `LDAR`, `STLR`, and `DMB ISH`.
+
+from Prim.Native.Nat use ℕ
+from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, is_usable_gpr
+from native.Bool use leb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+-- Exact ARMv8-A ordering opcodes (verified against Apple clang 21 assembler).
+pub enc_ldar_x20_x19 : ℕ
+enc_ldar_x20_x19 = 3370122868 -- 0xC8DFFE74: LDAR x20, [x19]
+
+pub enc_stlr_x20_x19 : ℕ
+enc_stlr_x20_x19 = 3365928564 -- 0xC89FFE74: STLR x20, [x19]
+
+pub enc_dmb_ish : ℕ
+enc_dmb_ish = 3573758911 -- 0xD5033BBF: DMB ISH
+
+-- Atomic memory-order tags for release-acquire synchronization.
+pub data MemOrder : Type 0 where
+  relaxed acquire release acq_rel : MemOrder
+
+-- A message-passing pair synchronizes when writer uses release (or stronger) and reader acquires.
+abbrev pub synchronizes_with : (writer : MemOrder) (reader : MemOrder) → Bool
+synchronizes_with release acquire = true
+synchronizes_with release acq_rel = true
+synchronizes_with acq_rel acquire = true
+synchronizes_with acq_rel acq_rel = true
+synchronizes_with _ _ = false
+
+-- Register guard for atomic loads/stores: neither data nor address register may be x18.
+abbrev pub valid_atomic_pair : (rt : ℕ) (rn : ℕ) → Bool
+valid_atomic_pair rt rn = is_usable_gpr rt && is_usable_gpr rn
+
+-- Monotone happens-before timestamp check (acquire observes >= release epoch).
+abbrev pub hb_ordered : (release_epoch : ℕ) (acquire_epoch : ℕ) → Bool
+hb_ordered rel acq = leb rel acq
+
+pub rel_acq_syncs : synchronizes_with release acquire ≡ true
+rel_acq_syncs = refl
+
+pub relaxed_does_not_sync : synchronizes_with relaxed acquire ≡ false
+relaxed_does_not_sync = refl
+
+pub atomic_x20_x19_safe : valid_atomic_pair 20 19 ≡ true
+atomic_x20_x19_safe = refl
+
+pub atomic_x18_blocked : valid_atomic_pair 20 DARWIN_RESERVED_REG ≡ false
+atomic_x18_blocked = refl
+
+pub epoch_hb_ok : hb_ordered 1 2 ≡ true
+epoch_hb_ok = refl
