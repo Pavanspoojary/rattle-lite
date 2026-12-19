@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌
 from RattleMac.arm64.Subset use is_usable_gpr
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, ◌&&◌
 
 -- Mask helper via modulus for exact bit widths.
 abbrev pub mask_bits : (width : ℕ) (val : ℕ) → ℕ
