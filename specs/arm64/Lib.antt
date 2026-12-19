@@ -3,5 +3,6 @@ pub mod Encode
 pub mod ProgramProof
 pub mod AddExitProof
 pub mod EmitterProps
+pub mod DecodeProof
 
 
