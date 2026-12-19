@@ -8,8 +8,9 @@
 
 use crate::arm64::{
     Cond, check_gpr, enc_add_reg_x, enc_add_sp, enc_adr, enc_b, enc_b_cond, enc_cmp_imm_x,
-    enc_cmp_reg_x, enc_cset, enc_ldr_x_sp, enc_mov_reg_x, enc_movk_x, enc_movz_x, enc_mul_x,
-    enc_str_x_sp, enc_sub_imm_x, enc_sub_reg_x, enc_sub_sp, enc_svc_darwin, words_to_le_bytes,
+    enc_cmp_reg_x, enc_cset, enc_dmb_ish, enc_ldar_x, enc_ldr_x_sp, enc_mov_reg_x, enc_movk_x,
+    enc_movn_x, enc_movz_x, enc_mul_x, enc_stlr_x, enc_str_x_sp, enc_sub_imm_x, enc_sub_reg_x,
+    enc_sub_sp, enc_svc_darwin, words_to_le_bytes,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +28,11 @@ pub enum MirOp {
     CmpLt { dst: usize, lhs: usize, rhs: usize },
     StoreSlot { src: usize, slot: usize },
     LoadSlot { dst: usize, slot: usize },
+    MmapAnon { dst: usize, len: u16 },
+    Munmap { addr: usize, len: u16 },
+    AtomicStoreRel { src: usize, addr: usize },
+    AtomicLoadAcq { dst: usize, addr: usize },
+    Barrier,
     Label { id: usize },
     Jump { target: usize },
     BranchIfGtImm { lhs: usize, imm: u16, target: usize },
@@ -68,6 +74,8 @@ pub fn interpret_mir(ops: &[MirOp], step_limit: usize) -> Result<(Vec<u8>, u8), 
         }
     }
     let mut regs = [0u64; REG_POOL.len()];
+    let mut heap: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut next_page: u64 = 0x0002_0000_0000;
     let frame_bytes = stack_frame_bytes(ops) as usize;
     let mut stack = vec![0u64; frame_bytes / 8];
     let mut out = Vec::new();
@@ -111,6 +119,36 @@ pub fn interpret_mir(ops: &[MirOp], step_limit: usize) -> Result<(Vec<u8>, u8), 
                 phys(dst)?;
                 regs[dst] = stack[slot];
             }
+            MirOp::MmapAnon { dst, len } => {
+                phys(dst)?;
+                if len == 0 || !len.is_multiple_of(16384) {
+                    return Err("mmap length must be a positive multiple of 16384 bytes".to_string());
+                }
+                let addr = next_page;
+                next_page += len as u64;
+                heap.insert(addr, 0);
+                regs[dst] = addr;
+            }
+            MirOp::Munmap { addr, .. } => {
+                if heap.remove(&regs[addr]).is_none() {
+                    return Err("munmap of unmapped address (double-free or invalid ptr)".to_string());
+                }
+            }
+            MirOp::AtomicStoreRel { src, addr } => {
+                let ptr = regs[addr];
+                if !heap.contains_key(&ptr) {
+                    return Err("atomic store to unmapped address (use-after-free)".to_string());
+                }
+                heap.insert(ptr, regs[src]);
+            }
+            MirOp::AtomicLoadAcq { dst, addr } => {
+                phys(dst)?;
+                let ptr = regs[addr];
+                regs[dst] = *heap
+                    .get(&ptr)
+                    .ok_or("atomic load from unmapped address (use-after-free)")?;
+            }
+            MirOp::Barrier => {}
             MirOp::Label { .. } => {}
             MirOp::Jump { target } => {
                 pc = *labels.get(&target).ok_or("unknown jump label")?;
@@ -219,6 +257,53 @@ pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
                 let rt = phys(dst)?;
                 regs_set.insert(rt);
                 words.push(enc_ldr_x_sp(rt, (slot * 8) as u16)?);
+            }
+            MirOp::MmapAnon { dst, len } => {
+                if len == 0 || !len.is_multiple_of(16384) {
+                    return Err("mmap length must be a positive multiple of 16384 bytes".to_string());
+                }
+                let rd = phys(dst)?;
+                regs_set.extend([3, 4, 5, rd]);
+                // Darwin SYS_mmap(0, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)
+                words.push(enc_movz_x(0, 0, 0)?);
+                words.push(enc_movz_x(1, len, 0)?);
+                words.push(enc_movz_x(2, 0x0003, 0)?); // PROT_READ | PROT_WRITE
+                words.push(enc_movz_x(3, 0x1002, 0)?); // MAP_PRIVATE | MAP_ANON
+                words.push(enc_movn_x(4, 0, 0)?);      // fd = -1
+                words.push(enc_movz_x(5, 0, 0)?);      // offset = 0
+                words.push(enc_movz_x(16, 197, 0)?);   // SYS_mmap
+                words.push(enc_svc_darwin());
+                words.push(enc_mov_reg_x(rd, 0)?);
+                if !syscalls.contains(&"mmap") {
+                    syscalls.push("mmap");
+                }
+            }
+            MirOp::Munmap { addr, len } => {
+                if len == 0 || !len.is_multiple_of(16384) {
+                    return Err("munmap length must be a positive multiple of 16384 bytes".to_string());
+                }
+                let ra = phys(addr)?;
+                regs_set.insert(ra);
+                words.push(enc_mov_reg_x(0, ra)?);
+                words.push(enc_movz_x(1, len, 0)?);
+                words.push(enc_movz_x(16, 73, 0)?);    // SYS_munmap
+                words.push(enc_svc_darwin());
+                if !syscalls.contains(&"munmap") {
+                    syscalls.push("munmap");
+                }
+            }
+            MirOp::AtomicStoreRel { src, addr } => {
+                let (rt, rn) = (phys(src)?, phys(addr)?);
+                regs_set.extend([rt, rn]);
+                words.push(enc_stlr_x(rt, rn)?);
+            }
+            MirOp::AtomicLoadAcq { dst, addr } => {
+                let (rt, rn) = (phys(dst)?, phys(addr)?);
+                regs_set.extend([rt, rn]);
+                words.push(enc_ldar_x(rt, rn)?);
+            }
+            MirOp::Barrier => {
+                words.push(enc_dmb_ish());
             }
             MirOp::Label { id } => {
                 labels.insert(id, words.len());
@@ -371,6 +456,19 @@ pub const FACT5_LOOP_DEMO: &[MirOp] = &[
     MirOp::Exit { src: 2 },
 ];
 
+/// Real Darwin heap + ARMv8 acquire-release demo:
+/// Maps 16 KiB RW anon page, release-stores 77, DMB ISH, acquire-loads 77, unmaps, prints `"heap-ok\n"`, exits 77.
+pub const HEAP_ATOMIC_DEMO: &[MirOp] = &[
+    MirOp::MmapAnon { dst: 0, len: 16384 },
+    MirOp::Const { dst: 1, value: 77 },
+    MirOp::AtomicStoreRel { src: 1, addr: 0 },
+    MirOp::Barrier,
+    MirOp::AtomicLoadAcq { dst: 2, addr: 0 },
+    MirOp::Munmap { addr: 0, len: 16384 },
+    MirOp::Write { text: "heap-ok\n" },
+    MirOp::Exit { src: 2 },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +499,25 @@ mod tests {
         assert!(proof.contains("frame_sp_aligned : is_sp_aligned 16 ≡ true"));
         assert!(proof.contains("call_write_allowed"));
         assert!(proof.contains("call_exit_allowed"));
+    }
+
+    #[test]
+    fn heap_atomic_roundtrip_and_uaf_guard() {
+        let (stdout, code) = interpret_mir(HEAP_ATOMIC_DEMO, 64).unwrap();
+        assert_eq!(stdout, b"heap-ok\n");
+        assert_eq!(code, 77);
+
+        let lowered = lower_mir_to_arm64(HEAP_ATOMIC_DEMO).unwrap();
+        assert!(!lowered.used_regs.contains(&18));
+        assert_eq!(lowered.syscalls, vec!["mmap", "munmap", "write", "exit"]);
+
+        // Use-after-free must be caught by the MIR interpreter.
+        let uaf = [
+            MirOp::MmapAnon { dst: 0, len: 16384 },
+            MirOp::Munmap { addr: 0, len: 16384 },
+            MirOp::AtomicLoadAcq { dst: 1, addr: 0 },
+            MirOp::Exit { src: 1 },
+        ];
+        assert!(interpret_mir(&uaf, 64).is_err());
     }
 }
