@@ -1,0 +1,5 @@
+# AnTT is a dependently-typed proof assistant closest in syntax to Agda.
+# Mark it explicitly so GitHub Linguist includes proof specs in repository stats.
+*.antt linguist-language=Agda linguist-detectable=true
+*.rs linguist-detectable=true
+*.py linguist-detectable=true
