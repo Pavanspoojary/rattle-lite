@@ -6,5 +6,6 @@ pub mod EmitterProps
 pub mod DecodeProof
 pub mod ControlFlow
 pub mod Concurrency
+pub mod ConcurrencyLaws
 
 
