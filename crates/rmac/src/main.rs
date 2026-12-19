@@ -6,6 +6,7 @@ mod cache;
 mod gc;
 mod macho;
 mod mir;
+mod sandbox;
 
 use std::fs;
 use std::path::Path;
@@ -25,7 +26,7 @@ fn write_exec(path: &Path, bytes: &[u8], sign: bool) -> Result<(), String> {
     }
     if sign && cfg!(target_os = "macos") {
         let status = Command::new("codesign")
-            .args(["--force", "-s", "-"])
+            .args(["--force", "--options=runtime", "-s", "-"])
             .arg(path)
             .status()
             .map_err(|e| e.to_string())?;
@@ -114,6 +115,14 @@ fn run() -> Result<i32, String> {
             println!("recorded: {fn_name} ({key})");
             Ok(0)
         }
+        Some("run-sandboxed") => {
+            let bin = Path::new(args.get(2).ok_or("usage: rmac run-sandboxed <binary>")?);
+            let out = sandbox::run_sandboxed(bin)?;
+            use std::io::Write;
+            std::io::stdout().write_all(&out.stdout).map_err(|e| e.to_string())?;
+            std::io::stderr().write_all(&out.stderr).map_err(|e| e.to_string())?;
+            Ok(out.status.code().unwrap_or(1))
+        }
         Some("verify") => {
             let bin = Path::new(args.get(2).ok_or("usage: rmac verify <binary>")?);
             let raw = fs::read(bin).map_err(|e| e.to_string())?;
@@ -124,7 +133,7 @@ fn run() -> Result<i32, String> {
             );
             Ok(if r.safe { 0 } else { 1 })
         }
-        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|gc|cache-check|cache-record|verify> ...".to_string()),
+        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|gc|cache-check|cache-record|run-sandboxed|verify> ...".to_string()),
     }
 }
 
