@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb
-from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Bool use Bool, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 
 -- Mach-O 64-bit magic (`MH_MAGIC_64`) and CPU type (`CPU_TYPE_ARM64`).
