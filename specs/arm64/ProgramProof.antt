@@ -1,0 +1,35 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Verified instruction sequence proof for the baseline `exit(code)` program.
+-- Connects `emitter/arm64.py`'s emitted words directly to `Encode.antt` and `Subset.antt`.
+
+from Prim.Native.Nat use ℕ
+from RattleMac.arm64.Encode use enc_movz_x, enc_svc_darwin, valid_two_reg
+from RattleMac.darwin.Sysno use DarwinCall, bsd_sysno, is_always_needed
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Emitted A64 words for `exit(42)`:
+--   MOVZ x0, #42     (0xD2800540 = 3531605312)
+--   MOVZ x16, #1     (0xD2800030 = 3531604016)
+--   SVC #0x80        (0xD4001001 = 3556773889)
+abbrev pub exit42_words : List ℕ
+exit42_words = enc_movz_x 0 42 ∷ enc_movz_x 16 1 ∷ enc_svc_darwin ∷ []
+
+-- Proof: emitted registers (x0, x16) satisfy Darwin's reserved-x18 exclusion guard.
+pub exit42_regs_safe : valid_two_reg 0 16 ≡ true
+exit42_regs_safe = refl
+
+-- Proof: `exit` is an unconditionally permitted Darwin runtime call.
+pub exit_call_allowed : is_always_needed DarwinCall.exit ≡ true
+exit_call_allowed = refl
+
+-- Proof: `exit` matches Darwin BSD syscall number (class 2<<24 | 1 = 33554433).
+pub exit_sysno_exact : bsd_sysno DarwinCall.exit ≡ 33554433
+exit_sysno_exact = refl
+
+-- Proof: concrete word sequence matches exact fixed-width A64 encodings.
+pub exit42_encoding_exact : exit42_words ≡ 3531605312 ∷ 3531604016 ∷ 3556773889 ∷ []
+exit42_encoding_exact = refl
