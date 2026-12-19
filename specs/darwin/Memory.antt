@@ -1,0 +1,72 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal memory-safety contract for Darwin anonymous heap pages (`SYS_mmap` / `SYS_munmap`).
+-- Enforces 16 KiB alignment, RW-only (no W+X), and valid Mapped/Unmapped lifecycle transitions.
+
+from Prim.Native.Nat use ℕ
+from RattleMac.target.PageBudget use DARWIN_PAGE_SIZE, is_page_aligned
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+-- Heap region lifecycle state.
+pub data RegionState : Type 0 where
+  unmapped mapped : RegionState
+
+-- Darwin VM protection flags (`PROT_READ = 1`, `PROT_WRITE = 2`, `PROT_EXEC = 4`).
+abbrev pub PROT_RW : ℕ
+PROT_RW = 3
+
+abbrev pub is_rw_only : (prot : ℕ) → Bool
+is_rw_only prot = eqb prot PROT_RW
+
+pub record HeapRegion : Type 0 where
+  pub base : ℕ
+  pub size : ℕ
+  pub prot : ℕ
+  pub state : RegionState
+
+-- Predicate ensuring a mapped heap region is non-empty, 16 KiB aligned, and non-executable.
+abbrev pub is_valid_mapped : HeapRegion → Bool
+is_valid_mapped r =
+    ltb 0 r.size
+    && is_page_aligned DARWIN_PAGE_SIZE r.base
+    && is_page_aligned DARWIN_PAGE_SIZE r.size
+    && is_rw_only r.prot
+    && (elim r.state [
+      | unmapped ↦ false
+      | mapped ↦ true
+    ])
+
+-- Safe dereference allowed only while region is mapped and valid.
+abbrev pub can_access : HeapRegion → Bool
+can_access r = is_valid_mapped r
+
+-- Safe unmap allowed only on a live mapped region (rules out double-free).
+abbrev pub can_unmap : HeapRegion → Bool
+can_unmap r = is_valid_mapped r
+
+-- Concrete witness: 16 KiB RW page at 0x2_0000_0000.
+abbrev pub sample_heap_page : HeapRegion
+sample_heap_page = record {
+  base = 8589934592;
+  size = 16384;
+  prot = PROT_RW;
+  state = mapped;
+}
+
+abbrev pub sample_freed_page : HeapRegion
+sample_freed_page = record sample_heap_page { state = unmapped; }
+
+pub mapped_page_accessible : can_access sample_heap_page ≡ true
+mapped_page_accessible = refl
+
+pub freed_page_blocked : can_access sample_freed_page ≡ false
+freed_page_blocked = refl
+
+pub double_unmap_blocked : can_unmap sample_freed_page ≡ false
+double_unmap_blocked = refl
+
+pub wx_heap_rejected : is_rw_only 7 ≡ false
+wx_heap_rejected = refl
