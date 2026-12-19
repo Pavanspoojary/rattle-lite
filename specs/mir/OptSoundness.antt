@@ -1,0 +1,92 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Structural induction proof that constant folding preserves MIR expression semantics
+-- for EVERY possible expression tree of arbitrary depth.
+
+from std.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Two-argument congruence helper built directly from `ap` and path composition.
+abbrev ap2 : {A B C : Type 0} (f : A → B → C) {a₁ a₂ : A} {b₁ b₂ : B}
+    → a₁ ≡ a₂ → b₁ ≡ b₂ → f a₁ b₁ ≡ f a₂ b₂
+ap2 f p q = ap (λ x. f x _) p ∙ ap (λ y. f _ y) q
+
+-- Core arithmetic MIR expression tree (mirroring `crates/rmac/src/opt.rs` folding rules).
+pub data MirExpr : Type 0 where
+  lit : ℕ → MirExpr
+  add : MirExpr → MirExpr → MirExpr
+  sub : MirExpr → MirExpr → MirExpr
+  mul : MirExpr → MirExpr → MirExpr
+
+-- Denotational (reference interpreter) semantics of a `MirExpr`.
+abbrev pub eval_expr : MirExpr → ℕ
+eval_expr (lit n) = n
+eval_expr (add a b) = eval_expr a + eval_expr b
+eval_expr (sub a b) = eval_expr a - eval_expr b
+eval_expr (mul a b) = eval_expr a * eval_expr b
+
+-- Smart constructors matching `opt.rs`'s constant-folding rewrite rules.
+abbrev pub mk_add : MirExpr → MirExpr → MirExpr
+mk_add (lit a) (lit b) = lit (a + b)
+mk_add x y = add x y
+
+abbrev pub mk_sub : MirExpr → MirExpr → MirExpr
+mk_sub (lit a) (lit b) = lit (a - b)
+mk_sub x y = sub x y
+
+abbrev pub mk_mul : MirExpr → MirExpr → MirExpr
+mk_mul (lit a) (lit b) = lit (a * b)
+mk_mul x y = mul x y
+
+-- Bottom-up constant-folding optimizer.
+abbrev pub fold_expr : MirExpr → MirExpr
+fold_expr (lit n) = lit n
+fold_expr (add a b) = mk_add (fold_expr a) (fold_expr b)
+fold_expr (sub a b) = mk_sub (fold_expr a) (fold_expr b)
+fold_expr (mul a b) = mk_mul (fold_expr a) (fold_expr b)
+
+-- Helper soundness lemmas for each smart constructor (for ALL sub-expressions x, y).
+pub mk_add_sound : (x y : MirExpr) → eval_expr (mk_add x y) ≡ eval_expr x + eval_expr y
+mk_add_sound (lit _) (lit _) = refl
+mk_add_sound (lit _) (add _ _) = refl
+mk_add_sound (lit _) (sub _ _) = refl
+mk_add_sound (lit _) (mul _ _) = refl
+mk_add_sound (add _ _) _ = refl
+mk_add_sound (sub _ _) _ = refl
+mk_add_sound (mul _ _) _ = refl
+
+pub mk_sub_sound : (x y : MirExpr) → eval_expr (mk_sub x y) ≡ eval_expr x - eval_expr y
+mk_sub_sound (lit _) (lit _) = refl
+mk_sub_sound (lit _) (add _ _) = refl
+mk_sub_sound (lit _) (sub _ _) = refl
+mk_sub_sound (lit _) (mul _ _) = refl
+mk_sub_sound (add _ _) _ = refl
+mk_sub_sound (sub _ _) _ = refl
+mk_sub_sound (mul _ _) _ = refl
+
+pub mk_mul_sound : (x y : MirExpr) → eval_expr (mk_mul x y) ≡ eval_expr x * eval_expr y
+mk_mul_sound (lit _) (lit _) = refl
+mk_mul_sound (lit _) (add _ _) = refl
+mk_mul_sound (lit _) (sub _ _) = refl
+mk_mul_sound (lit _) (mul _ _) = refl
+mk_mul_sound (add _ _) _ = refl
+mk_mul_sound (sub _ _) _ = refl
+mk_mul_sound (mul _ _) _ = refl
+
+-- Main inductive theorem: constant folding preserves `eval_expr` for EVERY `MirExpr` tree.
+pub fold_sound : (e : MirExpr) → eval_expr (fold_expr e) ≡ eval_expr e
+fold_sound (lit _) = refl
+fold_sound (add a b) =
+    mk_add_sound (fold_expr a) (fold_expr b)
+    ∙ ap2 (λ x y. x + y) (fold_sound a) (fold_sound b)
+fold_sound (sub a b) =
+    mk_sub_sound (fold_expr a) (fold_expr b)
+    ∙ ap2 (λ x y. x - y) (fold_sound a) (fold_sound b)
+fold_sound (mul a b) =
+    mk_mul_sound (fold_expr a) (fold_expr b)
+    ∙ ap2 (λ x y. x * y) (fold_sound a) (fold_sound b)
+
+-- Concrete corollary on `add_exit` expression (19 + 23 = 42).
+pub fold_add_exit_exact : fold_expr (add (lit 19) (lit 23)) ≡ lit 42
+fold_add_exit_exact = refl
