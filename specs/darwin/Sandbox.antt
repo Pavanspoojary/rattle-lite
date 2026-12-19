@@ -1,0 +1,35 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal Seatbelt sandbox policy contract for executed `rattle-lite` Mach-O binaries.
+-- Mirrors the deny-default profile emitted by `crates/rmac/src/sandbox.rs`.
+
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+pub record SandboxPolicy : Type 0 where
+  pub deny_default : Bool
+  pub hardened_runtime : Bool
+  pub allow_network : Bool
+  pub allow_file_write : Bool
+  pub allow_process_fork : Bool
+
+abbrev pub strict_darwin_policy : SandboxPolicy
+strict_darwin_policy = record {
+  deny_default = true;
+  hardened_runtime = true;
+  allow_network = false;
+  allow_file_write = false;
+  allow_process_fork = false;
+}
+
+abbrev pub is_isolated : SandboxPolicy → Bool
+is_isolated p =
+    p.deny_default
+    && p.hardened_runtime
+    && not p.allow_network
+    && not p.allow_file_write
+    && not p.allow_process_fork
+
+pub strict_policy_isolated : is_isolated strict_darwin_policy ≡ true
+strict_policy_isolated = refl
