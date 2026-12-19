@@ -1,0 +1,44 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal safety properties over emitted AArch64 baseline instructions.
+-- Checked offline by AnTT and antt-core with zero runtime overhead.
+
+from RattleMac.arm64.Encode use enc_add_imm_x, enc_add_sp, enc_movz_x, enc_ret, enc_sub_sp, valid_two_reg
+from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, FP_REG, LR_REG, is_sp_aligned
+from std.Bool use false, true
+from std.Path use refl, ◌≡◌
+
+-- Darwin platform register x18 must never pass either side of a two-register guard.
+pub x18_blocked_lhs : valid_two_reg DARWIN_RESERVED_REG 0 ≡ false
+x18_blocked_lhs = refl
+
+pub x18_blocked_rhs : valid_two_reg 0 DARWIN_RESERVED_REG ≡ false
+x18_blocked_rhs = refl
+
+-- AAPCS64 frame pointer (x29) and link register (x30) remain valid GPRs.
+pub fp_and_lr_usable : valid_two_reg FP_REG LR_REG ≡ true
+fp_and_lr_usable = refl
+
+-- Stack frame prologue/epilogue pairs keep exact 16-byte alignment and match ARMv8 encodings.
+pub sub_sp_16_exact : enc_sub_sp 16 ≡ 3506455551
+sub_sp_16_exact = refl
+
+pub add_sp_16_exact : enc_add_sp 16 ≡ 2432713727
+add_sp_16_exact = refl
+
+pub sp_16_aligned : is_sp_aligned 16 ≡ true
+sp_16_aligned = refl
+
+pub sp_24_rejected : is_sp_aligned 24 ≡ false
+sp_24_rejected = refl
+
+-- Canonical RET and ADD imm encodings stay pinned against accidental opcode drift.
+pub ret_exact : enc_ret ≡ 3596551104
+ret_exact = refl
+
+pub add_x0_x19_1_exact : enc_add_imm_x 0 19 1 ≡ 2432697952
+add_x0_x19_1_exact = refl
+
+pub movz_x19_19_exact : enc_movz_x 19 19 ≡ 3531604595
+movz_x19_19_exact = refl
