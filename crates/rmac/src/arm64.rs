@@ -9,6 +9,7 @@ pub const DARWIN_RESERVED_REG: u32 = 18;
 pub const SP_REG: u32 = 31;
 
 const OP_MOVZ_X: u32 = 0xD280_0000;
+const OP_MOVN_X: u32 = 0x9280_0000;
 const OP_MOVK_X: u32 = 0xF280_0000;
 const OP_ADD_IMM_X: u32 = 0x9100_0000;
 const OP_ADD_REG_X: u32 = 0x8B00_0000;
@@ -25,6 +26,9 @@ const OP_STP_PRE_X: u32 = 0xA980_0000; // STP Xt1, Xt2, [SP, #imm]!
 const OP_LDP_POST_X: u32 = 0xA8C0_0000; // LDP Xt1, Xt2, [SP], #imm
 const OP_STR_X_UOFF: u32 = 0xF900_0000;
 const OP_LDR_X_UOFF: u32 = 0xF940_0000;
+const OP_LDAR_X: u32 = 0xC8DF_FC00;
+const OP_STLR_X: u32 = 0xC89F_FC00;
+const OP_DMB_ISH: u32 = 0xD503_3BBF;
 const OP_CSINC_XZR: u32 = 0x9A9F_07E0; // CSET Xd, cond (with inverted cond)
 const OP_SVC_DARWIN: u32 = 0xD400_1001;
 const OP_RET: u32 = 0xD65F_03C0;
@@ -56,6 +60,31 @@ pub fn enc_movz_x(rd: u32, imm16: u16, shift: u32) -> Result<u32, String> {
         _ => return Err(format!("invalid MOVZ shift: {shift}")),
     };
     Ok(OP_MOVZ_X | (hw << 21) | ((imm16 as u32) << 5) | rd)
+}
+
+pub fn enc_movn_x(rd: u32, imm16: u16, shift: u32) -> Result<u32, String> {
+    check_gpr(rd)?;
+    let hw = match shift {
+        0 | 16 | 32 | 48 => shift / 16,
+        _ => return Err(format!("invalid MOVN shift: {shift}")),
+    };
+    Ok(OP_MOVN_X | (hw << 21) | ((imm16 as u32) << 5) | rd)
+}
+
+pub fn enc_ldar_x(rt: u32, rn: u32) -> Result<u32, String> {
+    check_gpr(rt)?;
+    check_gpr(rn)?;
+    Ok(OP_LDAR_X | (rn << 5) | rt)
+}
+
+pub fn enc_stlr_x(rt: u32, rn: u32) -> Result<u32, String> {
+    check_gpr(rt)?;
+    check_gpr(rn)?;
+    Ok(OP_STLR_X | (rn << 5) | rt)
+}
+
+pub const fn enc_dmb_ish() -> u32 {
+    OP_DMB_ISH
 }
 
 pub fn enc_movk_x(rd: u32, imm16: u16, shift: u32) -> Result<u32, String> {
@@ -314,5 +343,15 @@ mod tests {
         assert_eq!(enc_ldp_fp_lr(16).unwrap(), 0xA8C1_7BFD);
         assert!(enc_stp_fp_lr(24).is_err()); // must be 16-byte aligned
         assert!(enc_mul_x(18, 0, 1).is_err()); // x18 blocked
+    }
+
+    #[test]
+    fn memory_and_atomic_encodings() {
+        assert_eq!(enc_movn_x(4, 0, 0).unwrap(), 0x9280_0004);
+        assert_eq!(enc_ldar_x(20, 19).unwrap(), 0xC8DF_FE74);
+        assert_eq!(enc_stlr_x(20, 19).unwrap(), 0xC89F_FE74);
+        assert_eq!(enc_dmb_ish(), 0xD503_3BBF);
+        assert!(enc_ldar_x(18, 19).is_err());
+        assert!(enc_stlr_x(19, 18).is_err());
     }
 }
