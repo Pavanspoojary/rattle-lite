@@ -1,0 +1,82 @@
+-- Copyright 2026 rattle-mac contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Concrete sanity theorems verifying our Apple Silicon Mach-O, page budget, and ARM64 rules.
+
+from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, is_usable_gpr
+from RattleMac.darwin.Executable use IsDarwinExecutable
+from RattleMac.darwin.MachO use CPU_TYPE_ARM64, MH_MAGIC_64, MachO, Segment, is_safe_macho
+from RattleMac.target.PageBudget use DARWIN_PAGE_SIZE, bytes_for, default_darwin_config
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Valid RX __TEXT + RW __DATA signed ARM64 Mach-O image.
+abbrev pub text_seg : Segment
+text_seg = record {
+  vmaddr = 4294967296;
+  vmsize = 16384;
+  readable = true;
+  writable = false;
+  executable = true;
+}
+
+abbrev pub data_seg : Segment
+data_seg = record {
+  vmaddr = 4294983680;
+  vmsize = 16384;
+  readable = true;
+  writable = true;
+  executable = false;
+}
+
+abbrev pub wx_seg : Segment
+wx_seg = record {
+  vmaddr = 4294967296;
+  vmsize = 16384;
+  readable = true;
+  writable = true;
+  executable = true;
+}
+
+abbrev pub sample_safe_macho : MachO
+sample_safe_macho = record {
+  magic = MH_MAGIC_64;
+  cputype = CPU_TYPE_ARM64;
+  segments = text_seg ∷ data_seg ∷ [];
+  has_code_signature = true;
+}
+
+abbrev pub sample_wx_macho : MachO
+sample_wx_macho = record {
+  magic = MH_MAGIC_64;
+  cputype = CPU_TYPE_ARM64;
+  segments = wx_seg ∷ [];
+  has_code_signature = true;
+}
+
+-- Proof: 1 byte rounds up to one full 16 KiB Apple Silicon page.
+pub rounds_to_darwin_page : bytes_for DARWIN_PAGE_SIZE 1 ≡ 16384
+rounds_to_darwin_page = refl
+
+-- Proof: platform register x18 is rejected by the baseline register guard.
+pub x18_is_rejected : is_usable_gpr DARWIN_RESERVED_REG ≡ false
+x18_is_rejected = refl
+
+-- Proof: safe RX + RW signed ARM64 Mach-O passes `is_safe_macho`.
+pub safe_macho_accepted : is_safe_macho sample_safe_macho ≡ true
+safe_macho_accepted = refl
+
+-- Proof: W+X segment is rejected by `is_safe_macho`.
+pub wx_macho_rejected : is_safe_macho sample_wx_macho ≡ false
+wx_macho_rejected = refl
+
+-- Proof: witness that `default_darwin_config` + `sample_safe_macho` satisfies `IsDarwinExecutable`.
+pub sample_is_darwin_exec : IsDarwinExecutable default_darwin_config sample_safe_macho
+sample_is_darwin_exec = record {
+  safe_macho = refl;
+  page_aligned_stack = refl;
+  fixed_a64_width = refl;
+  keeps_x18_free = refl;
+  sp_aligned_start = refl;
+}
