@@ -1,0 +1,42 @@
+-- Copyright 2026 rattle-mac contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Apple Silicon page budget and runtime resource configuration.
+-- Mirrors upstream `refinement/behavior/src/Budget.antt`, parameterized for 16 KiB Darwin pages.
+
+from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond
+
+-- Apple Silicon macOS uses 16,384-byte VM pages (vs 4,096 bytes on x86-64 Linux).
+abbrev pub DARWIN_PAGE_SIZE : ℕ
+DARWIN_PAGE_SIZE = 16384
+
+pub record RuntimeConfig : Type 0 where
+  pub stack_size : ℕ
+  pub thread_overhead : ℕ
+  pub table_space : ℕ
+  pub page_size : ℕ
+
+-- Default runtime config for Apple Silicon userspace binaries.
+abbrev pub default_darwin_config : RuntimeConfig
+default_darwin_config = record {
+  stack_size = 8 * 1024 * 1024;
+  thread_overhead = 65536;
+  table_space = 0;
+  page_size = DARWIN_PAGE_SIZE;
+}
+
+-- Round requested mapping size up to whole Darwin pages (0 if above 47-bit user limit).
+abbrev pub bytes_for : (page_size : ℕ) (size : ℕ) → ℕ
+bytes_for page_size size =
+    cond (leb size (2 ^ 47 - page_size)) ((max 1 size + (page_size - 1)) / page_size * page_size) 0
+
+-- Worst-case mapped bytes for spawning a thread (`asked = 0` uses default stack size).
+abbrev pub thread_size : RuntimeConfig → (asked : ℕ) → ℕ
+thread_size config asked =
+    bytes_for config.page_size (cond (eqb asked 0) config.stack_size asked) + config.thread_overhead
+
+-- Maximum single-request allocation guard.
+abbrev pub is_page_aligned : (page_size : ℕ) (addr : ℕ) → Bool
+is_page_aligned page_size addr = eqb (addr / page_size * page_size) addr
