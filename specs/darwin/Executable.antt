@@ -7,15 +7,15 @@
 
 from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, INSTR_BYTES, is_sp_aligned, is_usable_gpr
 from RattleMac.darwin.MachO use MachO, is_safe_macho
-from RattleMac.darwin.Sysno use DarwinCall, is_always_needed, is_memory_call, is_thread_call
+from RattleMac.darwin.Sysno use DarwinCall, is_always_needed, is_io_call, is_memory_call, is_thread_call
 from RattleMac.target.PageBudget use RuntimeConfig, is_page_aligned
 from std.Bool use Bool, false, true, ◌||◌
 from std.Path use ◌≡◌
 
--- A Darwin runtime call is allowed when required unconditionally or tied to memory/thread ops.
+-- A Darwin runtime call is allowed when required unconditionally or tied to IO/memory/thread ops.
 abbrev pub is_allowed_runtime_call : DarwinCall → Bool
 is_allowed_runtime_call call =
-    is_always_needed call || is_memory_call call || is_thread_call call
+    is_always_needed call || is_io_call call || is_memory_call call || is_thread_call call
 
 -- Minimal platform soundness obligation carried by every verified `rattle-mac` executable.
 pub record IsDarwinExecutable (config : RuntimeConfig) (image : MachO) : Type 0 where
