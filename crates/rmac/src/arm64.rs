@@ -176,4 +176,21 @@ mod tests {
         ];
         assert_eq!(w, [3531605312, 3531604016, 3556773889]);
     }
+
+    #[test]
+    fn encode_decode_roundtrip_all_usable_gprs() {
+        for rd in 0u32..=30 {
+            if rd == DARWIN_RESERVED_REG {
+                assert!(enc_movz_x(rd, 7, 0).is_err());
+                continue;
+            }
+            let w = enc_movz_x(rd, 0x1234, 0).unwrap();
+            assert_eq!(w & 0x1F, rd);
+            assert_eq!((w >> 5) & 0xFFFF, 0x1234);
+            let a = enc_add_imm_x(rd, 19, 17).unwrap();
+            assert_eq!(a & 0x1F, rd);
+            assert_eq!((a >> 5) & 0x1F, 19);
+            assert_eq!((a >> 10) & 0x0FFF, 17);
+        }
+    }
 }
