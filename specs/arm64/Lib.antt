@@ -1,4 +1,6 @@
 pub mod Subset
 pub mod Encode
 pub mod ProgramProof
+pub mod AddExitProof
+
 
