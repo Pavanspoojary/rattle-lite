@@ -1,10 +1,10 @@
-# rattle-mac
+# rattle-lite
 
 Minimal, Apple Silicon (`arm64` / macOS) adaptation of [anthropics/rattle](https://github.com/anthropics/rattle) preserving the end-to-end verification seam (`IsBuiltFrom` -> `IsCompiledFrom`) without `mathlib`, Bazel, Stages 1-5 bootstrap, `quick`, or `O3`.
 
 ## Architecture Seams
 
-| Upstream (`rattle/`) | Replacement (`rattle-mac/`) | Notes |
+| Upstream (`rattle/`) | Replacement (`rattle-lite/`) | Notes |
 |---|---|---|
 | `logic/semantics/` + `logic/{sep,types,contracts,typing}` | Reuse unchanged | OS-agnostic syscall-log semantics |
 | `refinement/behavior/src/Budget.antt` (4 KiB pages) | `specs/target/PageBudget.antt` (16 KiB pages) | Apple Silicon VM page size is 16,384 bytes |
@@ -15,6 +15,6 @@ Minimal, Apple Silicon (`arm64` / macOS) adaptation of [anthropics/rattle](https
 
 ## Status
 
-- Phase 1: `antt` + `antt-core` building on Colab (`5dece6`, `x86_64` Linux) with `-j 2`, `lto = "thin"`, `debug = 0`, `overflow-checks = true`.
-- Phase 2/3: Core target-agnostic seams and minimal userspace Darwin/ARM64 AnTT specs scaffolded here.
+- Phase 1: `antt` (72 MB) + `antt-core` (7.8 MB) built cleanly on Colab (`5dece6`, `x86_64` Linux, `-j 2`, `lto = "thin"`, `debug = 0`, `overflow-checks = true`, 14m 07s, peak RAM 8.5 GiB, 679 MB `target/`).
+- Phase 2/3: Core seams, ARM64 encoder, Mach-O safety checker (`tools/verify_macho.py`, tested on `/usr/bin/true`), and Darwin/ARM64 specs verified via `antt check` (11 modules, 49 declarations admitted, 0 rejected, 6.62s) and `antt-core` slow kernel (`axioms: none`, `passed`).
 - Phase 4/5: Verified `arm64` baseline emitter, Mach-O writer, Darwin runtime shim, and `rmac` CLI (pending).
