@@ -1,0 +1,7 @@
+[
+  {"op": "const", "dst": 0, "value": 19},
+  {"op": "const", "dst": 1, "value": 23},
+  {"op": "add", "dst": 2, "lhs": 0, "rhs": 1},
+  {"op": "write", "text": "mir-ok\n"},
+  {"op": "exit", "src": 2}
+]
