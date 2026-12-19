@@ -1,0 +1,31 @@
+-- Copyright 2026 rattle-mac contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Minimal target-facing `IsCompiledFrom` contract for `aarch64-darwin`.
+-- Mirrors upstream `rattle/compiler/backend/refinement/linux/specs/Executable.antt`
+-- without pulling in `x86-model` or Linux kernel internals.
+
+from Prim.Native.Nat use ℕ
+from RattleMac.arm64.Subset use DARWIN_RESERVED_REG, INSTR_BYTES, is_sp_aligned, is_usable_gpr
+from RattleMac.darwin.MachO use MachO, is_safe_macho
+from RattleMac.darwin.Sysno use DarwinCall, is_always_needed, is_memory_call, is_thread_call
+from RattleMac.target.PageBudget use RuntimeConfig, is_page_aligned
+from std.Bool use Bool, true, ◌||◌
+from std.Path use ◌≡◌
+
+-- A Darwin runtime call is allowed when required unconditionally or tied to memory/thread ops.
+abbrev pub is_allowed_runtime_call : DarwinCall → Bool
+is_allowed_runtime_call call =
+    is_always_needed call || is_memory_call call || is_thread_call call
+
+-- Minimal platform soundness obligation carried by every verified `rattle-mac` executable.
+pub record IsDarwinExecutable (config : RuntimeConfig) (image : MachO) : Type 0 where
+  -- Header matches 64-bit ARM64 Mach-O, no W+X segment exists, and ad-hoc code signature is present.
+  pub safe_macho : is_safe_macho image ≡ true
+  -- Runtime page size matches Apple Silicon 16 KiB granularity.
+  pub page_aligned_stack : is_page_aligned config.page_size config.stack_size ≡ true
+  -- Instruction width is fixed 32-bit A64 and platform register x18 stays reserved.
+  pub fixed_a64_width : INSTR_BYTES ≡ 4
+  pub keeps_x18_free : is_usable_gpr DARWIN_RESERVED_REG ≡ false
+  -- Initial stack pointer obeys AAPCS64 16-byte alignment.
+  pub sp_aligned_start : is_sp_aligned config.stack_size ≡ true
