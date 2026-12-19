@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod arm64;
+mod gc;
 mod macho;
+mod mir;
 
 use std::fs;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
-fn write_exec(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_exec(path: &Path, bytes: &[u8], sign: bool) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -19,6 +21,16 @@ fn write_exec(path: &Path, bytes: &[u8]) -> Result<(), String> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    if sign && cfg!(target_os = "macos") {
+        let status = Command::new("codesign")
+            .args(["--force", "-s", "-"])
+            .arg(path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("codesign failed".to_string());
+        }
     }
     Ok(())
 }
@@ -35,7 +47,7 @@ fn run() -> Result<i32, String> {
             let out = Path::new(args.get(3).ok_or("usage: rmac emit-exit <code> <output>")?);
             let code_bytes = arm64::build_exit_program(code)?;
             let image = macho::build_macho_arm64(&code_bytes, &[])?;
-            write_exec(out, &image)?;
+            write_exec(out, &image, true)?;
             println!("emitted: {} ({} bytes)", out.display(), image.len());
             Ok(0)
         }
@@ -46,16 +58,35 @@ fn run() -> Result<i32, String> {
             payload.push(b'\n');
             let (code_bytes, rodata) = arm64::build_write_and_exit_program(&payload, 0)?;
             let image = macho::build_macho_arm64(&code_bytes, &rodata)?;
-            write_exec(out, &image)?;
+            write_exec(out, &image, true)?;
             println!("emitted: {} ({} bytes)", out.display(), image.len());
             Ok(0)
         }
         Some("emit-add-exit") => {
-            let out = Path::new(args.get(2).ok_or("usage: rmac emit-add-exit <output>")?);
-            let (code_bytes, rodata, _words) = arm64::build_add_exit_demo()?;
-            let image = macho::build_macho_arm64(&code_bytes, &rodata)?;
-            write_exec(out, &image)?;
+            let out = Path::new(args.get(2).ok_or("usage: rmac emit-add-exit <output> [proof.antt]")?);
+            let lowered = mir::lower_mir_to_arm64(mir::ADD_EXIT_DEMO)?;
+            let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
+            write_exec(out, &image, true)?;
+            if let Some(proof_path) = args.get(3) {
+                let p = Path::new(proof_path);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::write(p, mir::emit_mir_proof_antt("add_exit", &lowered))
+                    .map_err(|e| e.to_string())?;
+                println!("emitted proof: {}", p.display());
+            }
             println!("emitted: {} ({} bytes)", out.display(), image.len());
+            Ok(0)
+        }
+        Some("gc") => {
+            let cache = Path::new(args.get(2).ok_or("usage: rmac gc <cache_dir> [root]")?);
+            let root = args.get(3).map(Path::new).unwrap_or_else(|| Path::new("."));
+            let digest = gc::compute_spec_digest(root)?;
+            let (count, bytes) = gc::prune_cache(cache, Some(&digest))?;
+            println!("pruned: {count} entries ({bytes} bytes) | active_digest: {digest}");
             Ok(0)
         }
         Some("verify") => {
@@ -68,7 +99,7 @@ fn run() -> Result<i32, String> {
             );
             Ok(if r.safe { 0 } else { 1 })
         }
-        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|verify> ...".to_string()),
+        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|gc|verify> ...".to_string()),
     }
 }
 
