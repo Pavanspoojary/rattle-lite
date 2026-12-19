@@ -1,0 +1,57 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Universal (∀-quantified) W^X, signature, and header laws over all ARM64 Mach-O images.
+
+from RattleMac.darwin.MachO use CPU_TYPE_ARM64, MH_MAGIC_64, MachO, Segment, all_segments, is_not_wx, is_safe_macho
+from native.Bool use eqb
+from std.Bool use Bool, and-false, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+abbrev seg_append : List Segment → List Segment → List Segment
+seg_append [] ys = ys
+seg_append (x ∷ xs) ys = x ∷ seg_append xs ys
+
+abbrev header_ok : MachO → Bool
+header_ok m = eqb m.magic MH_MAGIC_64 && eqb m.cputype CPU_TYPE_ARM64
+
+-- For ANY segment list, if the head segment is W+X (writable AND executable), `all_segments` rejects it.
+pub wx_head_rejected : (seg : Segment) (rest : List Segment)
+    → seg.writable ≡ true
+    → seg.executable ≡ true
+    → all_segments (seg ∷ rest) is_not_wx ≡ false
+wx_head_rejected seg rest hw he =
+    let hw_he : (seg.writable && seg.executable) ≡ true
+      = ap (λ b. b && seg.executable) hw ∙ ap (λ b. true && b) he
+    in ap (λ b. not b && all_segments rest is_not_wx) hw_he
+
+-- Any image with `has_code_signature ≡ false` is NEVER safe (regardless of magic, cpu, or segments).
+pub unsigned_always_unsafe : (img : MachO)
+    → img.has_code_signature ≡ false
+    → is_safe_macho img ≡ false
+unsigned_always_unsafe img hs =
+    ap (λ b. header_ok img && b && all_segments img.segments is_not_wx) hs
+    ∙ ap (λ b. b && all_segments img.segments is_not_wx) (and-false (header_ok img))
+
+-- Inductive law: if a W+X segment appears ANYWHERE in the segment list, `all_segments` returns `false`.
+pub wx_anywhere_rejected : (pre : List Segment) (bad : Segment) (suf : List Segment)
+    → bad.writable ≡ true
+    → bad.executable ≡ true
+    → all_segments (seg_append pre (bad ∷ suf)) is_not_wx ≡ false
+wx_anywhere_rejected [] bad suf hw he = wx_head_rejected bad suf hw he
+wx_anywhere_rejected (x ∷ xs) bad suf hw he =
+    ap (λ b. is_not_wx x && b) (wx_anywhere_rejected xs bad suf hw he)
+    ∙ and-false (is_not_wx x)
+
+-- Corollary: any Mach-O image containing a W+X segment anywhere is NEVER safe.
+pub wx_image_always_unsafe : (img : MachO) (pre : List Segment) (bad : Segment) (suf : List Segment)
+    → img.segments ≡ seg_append pre (bad ∷ suf)
+    → bad.writable ≡ true
+    → bad.executable ≡ true
+    → is_safe_macho img ≡ false
+wx_image_always_unsafe img pre bad suf hsegs hw he =
+    let hbad : all_segments img.segments is_not_wx ≡ false
+      = ap (λ s. all_segments s is_not_wx) hsegs ∙ wx_anywhere_rejected pre bad suf hw he
+    in ap (λ b. header_ok img && img.has_code_signature && b) hbad
+       ∙ and-false (header_ok img && img.has_code_signature)
