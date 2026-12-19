@@ -1,0 +1,9 @@
+{
+  "name": "RattleMac",
+  "src": "specs",
+  "mounts": {
+    "native": "../rattle/antt/lib/native",
+    "std": "../rattle/antt/lib"
+  },
+  "native-extensions": ["nat"]
+}
