@@ -308,3 +308,6 @@ fn signed_fib_matches_mir_and_emitted_instructions() {
     }
     fs::remove_dir(dir).unwrap();
 }
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod mac_tests;
