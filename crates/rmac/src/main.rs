@@ -68,9 +68,18 @@ fn run() -> Result<i32, String> {
             println!("emitted: {} ({} bytes)", out.display(), image.len());
             Ok(0)
         }
-        Some("emit-fact5") => {
-            let out = Path::new(args.get(2).ok_or("usage: rmac emit-fact5 <output> [proof.antt]")?);
-            let lowered = mir::lower_mir_to_arm64(mir::FACT5_LOOP_DEMO)?;
+        Some(cmd @ ("emit-fact5" | "emit-heap" | "emit-add-exit")) => {
+            let out = Path::new(args.get(2).ok_or("expected <output> [proof.antt]")?);
+            let (module, ops) = match cmd {
+                "emit-fact5" => ("fact5", mir::FACT5_LOOP_DEMO),
+                "emit-heap" => ("heap_atomic", mir::HEAP_ATOMIC_DEMO),
+                _ => ("add_exit", mir::ADD_EXIT_DEMO),
+            };
+            let lowered = if cmd == "emit-fact5" {
+                mir::lower_mir_to_arm64(ops)?
+            } else {
+                mir::lower_mir_to_arm64(&opt::optimize_and_dce(ops))?
+            };
             let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
             write_exec(out, &image, true)?;
             if let Some(proof_path) = args.get(3) {
@@ -80,51 +89,15 @@ fn run() -> Result<i32, String> {
                 {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                fs::write(p, mir::emit_mir_proof_antt("fact5", &lowered))
+                fs::write(p, mir::emit_mir_proof_antt(module, &lowered))
                     .map_err(|e| e.to_string())?;
-                println!("emitted proof: {}", p.display());
+                println!("emitted proof source (unchecked): {}", p.display());
             }
-            println!("emitted: {} ({} bytes)", out.display(), image.len());
-            Ok(0)
-        }
-        Some("emit-heap") => {
-            let out = Path::new(args.get(2).ok_or("usage: rmac emit-heap <output> [proof.antt]")?);
-            let opt_ops = opt::optimize_and_dce(mir::HEAP_ATOMIC_DEMO);
-            let lowered = mir::lower_mir_to_arm64(&opt_ops)?;
-            let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
-            write_exec(out, &image, true)?;
-            if let Some(proof_path) = args.get(3) {
-                let p = Path::new(proof_path);
-                if let Some(parent) = p.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                fs::write(p, mir::emit_mir_proof_antt("heap_atomic", &lowered))
-                    .map_err(|e| e.to_string())?;
-                println!("emitted proof: {}", p.display());
+            if cmd == "emit-add-exit" {
+                println!("emitted: {} ({} bytes, {} A64 words)", out.display(), image.len(), lowered.words.len());
+            } else {
+                println!("emitted: {} ({} bytes)", out.display(), image.len());
             }
-            println!("emitted: {} ({} bytes)", out.display(), image.len());
-            Ok(0)
-        }
-        Some("emit-add-exit") => {
-            let out = Path::new(args.get(2).ok_or("usage: rmac emit-add-exit <output> [proof.antt]")?);
-            let opt_ops = opt::optimize_and_dce(mir::ADD_EXIT_DEMO);
-            let lowered = mir::lower_mir_to_arm64(&opt_ops)?;
-            let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
-            write_exec(out, &image, true)?;
-            if let Some(proof_path) = args.get(3) {
-                let p = Path::new(proof_path);
-                if let Some(parent) = p.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                fs::write(p, mir::emit_mir_proof_antt("add_exit", &lowered))
-                    .map_err(|e| e.to_string())?;
-                println!("emitted proof: {}", p.display());
-            }
-            println!("emitted: {} ({} bytes, {} A64 words)", out.display(), image.len(), lowered.words.len());
             Ok(0)
         }
         Some("gc") => {
@@ -255,13 +228,14 @@ fn run() -> Result<i32, String> {
                     &lowered,
                 );
                 for c in &checked.contract_summary {
-                    antt.push_str(&format!("\n-- contract: {c}"));
+                    antt.push_str("\n-- contract: ");
+                    antt.push_str(c);
                 }
                 if !checked.contract_summary.is_empty() {
                     antt.push('\n');
                 }
                 fs::write(p, antt).map_err(|e| e.to_string())?;
-                println!("emitted proof: {}", p.display());
+                println!("emitted proof source (unchecked): {}", p.display());
             }
             println!(
                 "built: {} ({} bytes, {} A64 words, {} fns)",
@@ -277,7 +251,7 @@ fn run() -> Result<i32, String> {
             let raw = fs::read(bin).map_err(|e| e.to_string())?;
             let r = macho::inspect_macho(&raw)?;
             println!(
-                "safe: {}\nmagic_ok: {}\narm64_ok: {}\npie_ok: {}\npagezero_ok: {}\nhas_code_signature: {}\nwx_violations: {:?}\nunaligned_segments: {:?}",
+                "safe: {}\nscope: Mach-O layout only\nsignature_validity: unchecked\nmagic_ok: {}\narm64_ok: {}\npie_ok: {}\npagezero_ok: {}\nhas_code_signature: {}\nwx_violations: {:?}\nunaligned_segments: {:?}",
                 r.safe, r.magic_ok, r.arm64_ok, r.pie_ok, r.pagezero_ok, r.has_code_signature, r.wx_violations, r.unaligned_segments
             );
             Ok(if r.safe { 0 } else { 1 })
