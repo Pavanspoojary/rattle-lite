@@ -3,6 +3,8 @@
 
 mod arm64;
 mod cache;
+mod check;
+mod front;
 mod gc;
 mod macho;
 mod mir;
@@ -178,6 +180,93 @@ fn run() -> Result<i32, String> {
             );
             Ok(0)
         }
+        Some("build") => {
+            let src_path = Path::new(args.get(2).ok_or("usage: rmac build <program.rt> <output> [--emit-proof <file.antt>] [--stdlib <dir>] [--opt]")?);
+            let out = Path::new(args.get(3).ok_or("usage: rmac build <program.rt> <output> [--emit-proof <file.antt>] [--stdlib <dir>] [--opt]")?);
+            let mut proof_path: Option<String> = None;
+            let mut stdlib_dir: Option<String> = None;
+            let mut use_opt = false;
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--emit-proof" => {
+                        proof_path = Some(args.get(i + 1).ok_or("--emit-proof requires a path")?.clone());
+                        i += 2;
+                    }
+                    "--stdlib" => {
+                        stdlib_dir = Some(args.get(i + 1).ok_or("--stdlib requires a directory")?.clone());
+                        i += 2;
+                    }
+                    "--opt" => {
+                        use_opt = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag for build: {other}")),
+                }
+            }
+            let src = fs::read_to_string(src_path).map_err(|e| format!("failed reading {}: {e}", src_path.display()))?;
+            let user_prog = front::parse_program(&src)?;
+
+            let mut stdlibs = Vec::new();
+            let candidate_dir = stdlib_dir.as_deref().map(Path::new).map(Path::to_path_buf).or_else(|| {
+                let p = Path::new("stdlib");
+                if p.is_dir() {
+                    return Some(p.to_path_buf());
+                }
+                src_path.parent().and_then(|par| {
+                    let alt = par.join("../stdlib");
+                    if alt.is_dir() { Some(alt) } else { None }
+                })
+            });
+            if let Some(dir) = candidate_dir {
+                for name in ["core.rt", "alloc.rt", "io.rt"] {
+                    let f = dir.join(name);
+                    if f.is_file() {
+                        let lib_src = fs::read_to_string(&f).map_err(|e| format!("failed reading {}: {e}", f.display()))?;
+                        stdlibs.push(front::parse_program(&lib_src)?);
+                    }
+                }
+            }
+
+            let merged = check::merge_reachable_stdlib(&user_prog, &stdlibs);
+            let checked = check::typecheck_and_lower(&merged)?;
+            let final_ops = if use_opt {
+                opt::optimize_and_dce(&checked.ops)
+            } else {
+                checked.ops
+            };
+            let lowered = mir::lower_mir_to_arm64(&final_ops)?;
+            let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
+            write_exec(out, &image, true)?;
+            if let Some(pp) = proof_path {
+                let p = Path::new(&pp);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut antt = mir::emit_mir_proof_antt(
+                    src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("rt_program"),
+                    &lowered,
+                );
+                for c in &checked.contract_summary {
+                    antt.push_str(&format!("\n-- contract: {c}"));
+                }
+                if !checked.contract_summary.is_empty() {
+                    antt.push('\n');
+                }
+                fs::write(p, antt).map_err(|e| e.to_string())?;
+                println!("emitted proof: {}", p.display());
+            }
+            println!(
+                "built: {} ({} bytes, {} A64 words, {} fns)",
+                out.display(),
+                image.len(),
+                lowered.words.len(),
+                lowered.fn_frames.len()
+            );
+            Ok(0)
+        }
         Some("verify") => {
             let bin = Path::new(args.get(2).ok_or("usage: rmac verify <binary>")?);
             let raw = fs::read(bin).map_err(|e| e.to_string())?;
@@ -188,7 +277,7 @@ fn run() -> Result<i32, String> {
             );
             Ok(if r.safe { 0 } else { 1 })
         }
-        _ => Err("usage: rmac <emit-exit|emit-write|emit-add-exit|emit-fact5|emit-heap|gc|cache-check|cache-record|verify-proofs|run-sandboxed|verify> ...".to_string()),
+        _ => Err("usage: rmac <build|emit-exit|emit-write|emit-add-exit|emit-fact5|emit-heap|gc|cache-check|cache-record|verify-proofs|run-sandboxed|verify> ...".to_string()),
     }
 }
 
