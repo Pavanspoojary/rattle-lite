@@ -4,6 +4,7 @@
 //! Content-addressed cache digest (FIPS 180-4 SHA-256, zero deps) and intermediate artifact GC.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const INTERMEDIATE_SUFFIXES: &[&str] = &[
@@ -97,6 +98,19 @@ impl Sha256 {
         }
     }
 
+    fn update_file(&mut self, path: &Path) -> std::io::Result<()> {
+        let mut file = fs::File::open(path)?;
+        let mut buf = [0; 4096];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => self.update(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub fn finalize_hex(mut self) -> String {
         let used = (self.len % 64) as usize;
         self.buf[used] = 0x80;
@@ -117,12 +131,11 @@ impl Sha256 {
 }
 
 fn collect_antt_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
             collect_antt_files(&path, out)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("antt") {
             out.push(path);
@@ -134,12 +147,15 @@ fn collect_antt_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
 pub fn compute_spec_digest(root: &Path) -> Result<String, String> {
     let mut h = Sha256::new();
     let project = root.join("antt-project.json");
-    if project.exists() {
+    if project.try_exists().map_err(|e| e.to_string())? {
         h.update(b"antt-project.json\0");
-        h.update(&fs::read(&project).map_err(|e| e.to_string())?);
+        h.update_file(&project).map_err(|e| e.to_string())?;
     }
     let mut files = Vec::new();
-    collect_antt_files(&root.join("specs"), &mut files)?;
+    let specs = root.join("specs");
+    if specs.try_exists().map_err(|e| e.to_string())? {
+        collect_antt_files(&specs, &mut files)?;
+    }
     files.sort();
     for path in files {
         let rel = path
@@ -149,7 +165,7 @@ pub fn compute_spec_digest(root: &Path) -> Result<String, String> {
             .replace('\\', "/");
         h.update(rel.as_bytes());
         h.update(b"\0");
-        h.update(&fs::read(&path).map_err(|e| e.to_string())?);
+        h.update_file(&path).map_err(|e| e.to_string())?;
     }
     Ok(h.finalize_hex())
 }
