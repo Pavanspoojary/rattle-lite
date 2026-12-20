@@ -1,0 +1,15 @@
+// Copyright 2026 rattle-lite contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Safe linear `PageBuf` lifecycle using `stdlib/alloc.rt`:
+// allocates 16 KiB RW page, stores/loads 77, frees cleanly, prints "heap-ok\n", exits 77.
+
+fn main() -> u8 {
+    let p: PageBuf = page_new();
+    store(p, 77);
+    let v: u64 = load(p);
+    free_page(p);
+    assert(v == 77);
+    write("heap-ok\n");
+    return v as u8;
+}
