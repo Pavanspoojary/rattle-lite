@@ -18,7 +18,12 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-fn write_exec(path: &Path, bytes: &[u8], sign: bool) -> Result<(), String> {
+fn write_exec_with_id(
+    path: &Path,
+    bytes: &[u8],
+    sign: bool,
+    identifier: Option<&str>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -31,16 +36,21 @@ fn write_exec(path: &Path, bytes: &[u8], sign: bool) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     if sign && cfg!(target_os = "macos") {
-        let status = Command::new("codesign")
-            .args(["--force", "--options=runtime", "-s", "-"])
-            .arg(path)
-            .status()
-            .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new("codesign");
+        cmd.args(["--force", "--options=runtime", "-s", "-"]);
+        if let Some(id) = identifier {
+            cmd.args(["-i", id]);
+        }
+        let status = cmd.arg(path).status().map_err(|e| e.to_string())?;
         if !status.success() {
             return Err("codesign failed".to_string());
         }
     }
     Ok(())
+}
+
+fn write_exec(path: &Path, bytes: &[u8], sign: bool) -> Result<(), String> {
+    write_exec_with_id(path, bytes, sign, None)
 }
 
 fn run(args: &[String]) -> Result<i32, String> {
