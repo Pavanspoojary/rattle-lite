@@ -1,0 +1,48 @@
+// Copyright 2026 rattle-lite contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Minimal verified core helpers (auto-inlined during `rmac build`).
+
+fn min(a: u64, b: u64) -> u64
+    ensures { result <= a }
+    ensures { result <= b }
+{
+    if a < b {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+fn max(a: u64, b: u64) -> u64
+    ensures { result >= a }
+    ensures { result >= b }
+{
+    if a < b {
+        return b;
+    } else {
+        return a;
+    }
+}
+
+fn clamp(x: u64, lo: u64, hi: u64) -> u64
+    requires { lo <= hi }
+    ensures { result >= lo }
+    ensures { result <= hi }
+{
+    let bounded: u64 = min(x, hi);
+    return max(lo, bounded);
+}
+
+fn abs_diff(a: u64, b: u64) -> u64 {
+    if a < b {
+        return b - a;
+    } else {
+        return a - b;
+    }
+}
+
+fn assert_eq_u64(a: u64, b: u64) -> u64 {
+    assert(a == b);
+    return a;
+}
