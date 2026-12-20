@@ -29,13 +29,14 @@ Low-compute, Apple Silicon (`arm64` / macOS) verified compiler core adapted from
 - **`mir.rs`**: Typed MIR with arithmetic, `Div`/`Rem`, `LoadAt`/`StoreAt`, `Read`, `Write`/`WriteOwned`, `MmapAnon`/`Munmap`, atomics, `FnEntry`/`Call`/`Ret` (AAPCS64 callee-saved `x19..x28` + `FP/LR` frames supporting recursion), step-bounded call-stack interpreter, 2-pass lowering, and `.antt` proof emitter.
 - **`opt.rs`**: Single-pass basic-block constant folding and dead-`Const` elimination (`closed_tail`, safe `/ 0` non-folding, conservative across `Call`/`Ret`/`FnEntry`/branches). Folds `add_exit` **11 -> 9**, `fib` **122 -> 120**, `heap_safe` **85 -> 81**, `core_demo` **443 -> 441** A64 words.
 - **`macho.rs`**: 16 KiB-aligned 64-bit ARM64 Mach-O writer and verifier (`MH_MAGIC_64`, `CPU_TYPE_ARM64`, `MH_PIE`, `__PAGEZERO` `PROT_NONE`, zero W+X, 16 KiB alignment, `LC_CODE_SIGNATURE`, universal FAT slice parsing).
-- **`cache.rs` / `gc.rs` / `verify_antt.rs`**: Pure-Rust SHA-256 spec digest, digest-safe cache GC, and per-function proof receipt driver (**0.666s cold / 4 ms warm** on macOS).
+- **`cache.rs` / `gc.rs` / `verify_antt.rs`**: Pure-Rust SHA-256 spec digest, digest-safe cache GC, and scoped proof receipts (see the Mac comparison below).
 - **`sandbox.rs`**: Deny-default macOS Seatbelt (`/usr/bin/sandbox-exec`) runner paired with `codesign --force --options=runtime -s -` (Hardened Runtime).
 
 ## CLI Usage
 
 ```sh
 cargo +stable build --release --manifest-path crates/rmac/Cargo.toml
+export PATH="$PWD/crates/rmac/target/release:$PATH"
 
 rmac build examples/fib.rt ./out_fib --opt --emit-proof ./FibProof.antt
 rmac build examples/heap_safe.rt ./out_heap --opt --emit-proof ./HeapProof.antt
@@ -48,11 +49,42 @@ rmac emit-write "hello from rattle-lite!" ./out_hello
 rmac emit-add-exit ./out_add ./AddExitProof.antt
 rmac emit-fact5 ./out_fact5 ./Fact5Proof.antt
 rmac emit-heap ./out_heap_demo ./HeapDemoProof.antt
-rmac verify-proofs . <cache_dir>
-rmac gc <cache_dir> .
+export ANTT_BIN="$PWD/../rattle/antt/target/release/antt"
+cache="$HOME/Library/Caches/rattle-lite"
+rmac verify-proofs . "$cache"
+rmac verify-proofs . "$cache" --source RattleMac.mir.OptSoundness.fold_sound
+rmac gc "$cache" .
 ```
 
-## Measured Benchmarks & Security Tests
+## What verification covers
+
+- **Project.** `verify-proofs` runs `antt check --no-cache -j 1` on a miss. A hit uses the local receipt and launches no checker.
+- **Named source declaration.** `--source RattleMac.mir.OptSoundness.fold_sound` runs `antt type --no-cache -j 1` on the declaring file and its imports. It checks that file and looks up the admitted name. Use dot-separated ASCII identifiers under `RattleMac`. A source receipt cannot satisfy a project or core request.
+- **Core replay.** A positional theorem requires `ANTT_CORE_BIN`. On a miss both project checking and `antt-core --show` must succeed. The upstream build tested here uses Linux’s `/proc/self/exe` for its module cache and a Linux-only proved kernel. On macOS replay fails without issuing a receipt. There is no automatic fallback.
+- **Executable.** `rmac verify` checks Mach-O layout and signature command presence. Run `codesign --verify --strict ./out_fib` to validate the signature. The Apple Silicon test compares signed instructions at the entry point against ARM64 lowering and compares native output and exit status with the MIR interpreter.
+- **Generated AnTT.** `--emit-proof` writes source. To check it, emit to `specs/FibGenerated.antt` in a scratch copy of the project, add `pub mod FibGenerated` to `specs/Lib.antt`, and run `"$ANTT_BIN" check --no-cache specs/FibGenerated.antt`. The declarations check selected properties such as frame alignment. Contracts remain comments. These checks do not establish end-to-end equivalence of source and executable.
+
+Use a private cache with trusted inputs. Receipts cover the project manifest, local spec contents and paths, check scope, name and configured checker paths. Older ambiguous receipts are ignored. Use a fresh cache after changing mounted libraries, replacing a checker in place or changing what PATH resolves. Keep inputs stable during a check. `gc` removes obsolete digest directories.
+
+## Apple Silicon comparison
+
+The release compiler shrank from **778,816 to 659,536 bytes** with release symbols stripped. Signed Fibonacci binaries stayed at 16,736 bytes. Each successful check writes one 64-byte receipt on a miss. A hit writes none. Distinct scopes have separate receipts.
+
+The table compares revision `4b5d032` with this release on the same arm64 Mac and Rust 1.100.1. Each cell shows baseline → current medians from alternating runs. Wall time includes process startup. CPU time sums user and system time from `wait4`. RSS is the median of each run’s peak resident size.
+
+| Workload | Runs per version | Wall time (ms) | CPU time (ms) | Peak RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Empty project cache | 5 | 666 → 1,189 | 1,237 → 1,186 | 122,752 → 94,944 |
+| One spec comment changed | 5 | 668 → 1,195 | 1,250 → 1,193 | 123,312 → 94,912 |
+| Unchanged project | 35 | 2.034 → 1.965 | 1.622 → 1.564 | 1,888 → 1,888 |
+| Fibonacci build | 20 | 15.54 → 15.42 | 13.01 → 12.94 | 5,184 → 5,168 |
+| Fibonacci with `--opt` | 20 | 14.96 → 14.64 | 12.59 → 12.39 | 5,184 → 5,184 |
+
+One checker worker reduces CPU and memory at the cost of about half a second on a project miss. Build differences overlap run-to-run variation. These measurements do not establish a hard ceiling on instantaneous CPU, temporary disk use or physical writes.
+
+All 28 release tests passed. The project check admitted 3,797 declarations across 148 modules. Both generated Fibonacci modules passed separately with 15 declarations each and no holes. Core replay failed on this Mac and did not create a receipt.
+
+## Historical benchmarks and tests
 
 Measured live on Apple Silicon macOS (`arm64`, 10 cores, 16 GiB RAM, `rustc 1.100.1`):
 
@@ -65,7 +97,7 @@ Measured live on Apple Silicon macOS (`arm64`, 10 cores, 16 GiB RAM, `rustc 1.10
 | Compiler / output size | Full `rattle` + musl + AnTT / static ELF64 | `rmac`: **761 KB** (`std` only); output: **16,400 B** unsigned Mach-O |
 | Peak runtime perf | `zlib` **1.5x** `libdeflate` (large files); ray tracer **0.9–1.0x** Embree 4.4 | Baseline A64 + basic-block constant folding/DCE + AAPCS64 register args (no O3/SIMD) |
 
-### Live Verification Results
+### Earlier verification results
 - **Rust unit tests:** **24/24 passed (0.00s), 0 warnings** (`arm64`, `front`, `check`, `mir`, `opt`, `macho`, `cache`, `gc`, `sandbox`).
 - **Sandboxed `.rt` end-to-end runs (unopt + `--opt`, Hardened Runtime, `safe: true`):**
   - `examples/fib.rt`: `122 -> 120` A64 words, `fib10-ok`, exit `55`
@@ -90,7 +122,7 @@ Measured live on Apple Silicon macOS (`arm64`, 10 cores, 16 GiB RAM, `rustc 1.10
 
 ## Scope & Honest Gaps
 
-`rattle-lite` verifies target contracts, opcode encodings, round-trip decoders, memory/ownership/concurrency/sandbox policies, minimal stdlib laws, optimizer guards, and emitted MIR certificates in AnTT — **not** traits/generics/`dyn`, full Polonius lifetime regions, `async`/`await`, macros, SIMD floats, C FFI, `HashMap`, upstream's 35 MB `library/` tree, in-process `antt` Rust library linking (would bloat `rmac` from **761 KB** to ~72 MB+), or Aeneas/Verus verification of `rmac`'s Rust source code itself.
+`rattle-lite` verifies target contracts, opcode encodings, round-trip decoders, memory/ownership/concurrency/sandbox policies, minimal stdlib laws, optimizer guards, and selected properties of lowered MIR in AnTT — **not** traits/generics/`dyn`, full Polonius lifetime regions, `async`/`await`, macros, SIMD floats, C FFI, `HashMap`, upstream's 35 MB `library/` tree, in-process `antt` Rust library linking, or Aeneas/Verus verification of `rmac`'s Rust source code itself.
 
 ## License
 
