@@ -394,9 +394,18 @@ fn translate_val(
             if !modeled_fns.contains(name) {
                 return Err(format!("function '{name}' is not modeled as a pure AnTT definition"));
             }
+            let callee = fn_sigs.get(name);
             let mut out = fn_sym(name);
-            for a in args {
-                let va = translate_val(a, env, fn_sigs, modeled_fns, imp)?;
+            for (i, a) in args.iter().enumerate() {
+                let raw = translate_val(a, env, fn_sigs, modeled_fns, imp)?;
+                let va = if let Some(c) = callee
+                    && let Some(p) = c.params.get(i)
+                {
+                    let src_ty = expr_val_ty(a, env, fn_sigs)?;
+                    narrow_u8_if_needed(raw, &p.ty, &src_ty, imp)
+                } else {
+                    raw
+                };
                 out.push(' ');
                 out.push_str(&va);
             }
@@ -876,12 +885,19 @@ fn emit_call_obligations_in_expr(
                             caller.name, 0, p.name, callee.name, p.ty
                         ));
                     }
-                    let av = translate_val(a, env, fn_sigs, modeled, imp).map_err(|e| {
+                    let src_ty = expr_val_ty(a, env, fn_sigs).map_err(|e| {
                         format!(
                             "cannot verify call to '{}' from fn '{}' (requires #0): {e}",
                             callee.name, caller.name
                         )
                     })?;
+                    let raw_av = translate_val(a, env, fn_sigs, modeled, imp).map_err(|e| {
+                        format!(
+                            "cannot verify call to '{}' from fn '{}' (requires #0): {e}",
+                            callee.name, caller.name
+                        )
+                    })?;
+                    let av = narrow_u8_if_needed(raw_av, &p.ty, &src_ty, imp);
                     let mut deps = BTreeSet::new();
                     expr_deps(a, env, &mut deps);
                     callee_env.insert(p.name.clone(), (av, p.ty.clone(), deps));
@@ -1638,7 +1654,12 @@ pub(crate) fn validate_single_report(
         }
     }
     if let Some(expected) = expected_decls {
-        let exp_set: BTreeSet<String> = expected.iter().cloned().collect();
+        let mut exp_set = BTreeSet::new();
+        for name in expected {
+            if !exp_set.insert(name.clone()) {
+                return Err(format!("duplicate expected declaration '{name}'"));
+            }
+        }
         if seen_decls != exp_set {
             return Err(format!(
                 "report declaration set mismatch: expected {exp_set:?}, got {seen_decls:?}"
@@ -1959,6 +1980,27 @@ fn main() -> u8 { return f(true) as u8; }
         assert!(validate_single_report(true, r#"{"verdict":"accepted","verdict":"accepted"}"#, "", "RtContracts.Contracts", None).is_err());
         // Missing expected declaration.
         assert!(validate_single_report(true, good, "", "RtContracts.Contracts", Some(&["t0".into(), "t1".into()])).is_err());
+        // Duplicated declaration in report JSON (even with matching expected count).
+        let dup_report = r#"{
+            "verdict": "accepted",
+            "module": "RtContracts.Contracts",
+            "elaborated_this_run": true,
+            "reused_declarations": 0,
+            "holes": { "declarations": 0, "goals": 0 },
+            "stopped": null,
+            "caught": [],
+            "trust": { "assumed": [], "on_trust": [], "on_trust_elsewhere": 0 },
+            "declarations": [
+                {"name": "t0", "status": "admitted", "assumed": false, "reused": false, "kernel_checked": true, "errors": [], "goals": [], "depends_on_holes": [], "depends_on_unadmitted": []},
+                {"name": "t0", "status": "admitted", "assumed": false, "reused": false, "kernel_checked": true, "errors": [], "goals": [], "depends_on_holes": [], "depends_on_unadmitted": []}
+            ]
+        }"#;
+        assert!(validate_single_report(true, dup_report, "", "RtContracts.Contracts", Some(&["t0".into(), "t1".into()])).is_err());
+        assert!(validate_single_report(true, dup_report, "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        // Unrelated accepted declaration with the same count.
+        assert!(validate_single_report(true, &good.replace("\"t0\"", "\"unrelated\""), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        // Duplicate name in expected_decls itself must be rejected rather than deduplicated.
+        assert!(validate_single_report(true, good, "", "RtContracts.Contracts", Some(&["t0".into(), "t0".into()])).is_err());
         // Non-zero holes / assumed / reused.
         assert!(validate_single_report(true, &good.replace("\"declarations\": 0", "\"declarations\": 1"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
         assert!(validate_single_report(true, &good.replace("\"assumed\": []", "\"assumed\": [\"ax\"]"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
@@ -2053,5 +2095,84 @@ fn main() -> u8 { return 0; }
             .err()
             .expect("division by zero must be rejected");
         assert!(err.contains("div_nonzero"), "{err}");
+    }
+
+    #[test]
+    fn rl01_rejects_u8_param_narrowing_bypass() {
+        let src = r#"
+fn need_nz_u8(x: u8) -> u8 requires { x != 0 } { return x; }
+fn main() -> u8 {
+    return need_nz_u8(256);
+}
+"#;
+        let err = verify_contracts(&parse_program(src).unwrap())
+            .err()
+            .expect("passing 256 (0 mod 256) to u8 requires { x != 0 } must fail");
+        assert!(err.contains("call_main_0_req_0"), "{err}");
+    }
+
+    #[test]
+    fn rl01_rejects_nested_and_reassigned_zero_allows_guarded() {
+        let nested_bad = r#"
+fn id(x: u64) -> u64 ensures { result == x } { return x; }
+fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+fn main() -> u8 { return need_nz(id(0)) as u8; }
+"#;
+        let err = verify_contracts(&parse_program(nested_bad).unwrap()).err().unwrap();
+        assert!(err.contains("call_main_0_req_0"), "{err}");
+
+        let branch_bad = r#"
+fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+fn f(flag: bool) -> u64 {
+    let mut x: u64 = 1;
+    if flag {
+        x = 0;
+    }
+    return need_nz(x);
+}
+fn main() -> u8 { return f(true) as u8; }
+"#;
+        let err = verify_contracts(&parse_program(branch_bad).unwrap()).err().unwrap();
+        assert!(err.contains("need_nz") && err.contains("unavailable"), "{err}");
+
+        let shadow_bad = r#"
+fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+fn f(flag: bool, x: u64) -> u64 requires { x != 0 } {
+    if flag {
+        let x: u64 = 0;
+        return need_nz(x);
+    } else {
+        return need_nz(x);
+    }
+}
+fn main() -> u8 { return f(true, 5) as u8; }
+"#;
+        let err = verify_contracts(&parse_program(shadow_bad).unwrap()).err().unwrap();
+        assert!(err.contains("call_f_0_req_0"), "{err}");
+
+        let unsupported = r#"
+fn unmodeled(x: u64) -> u64 { return x; }
+fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+fn main() -> u8 { return need_nz(unmodeled(1)) as u8; }
+"#;
+        let err = verify_contracts(&parse_program(unsupported).unwrap()).err().unwrap();
+        assert!(err.contains("not modeled"), "{err}");
+
+        let guarded_ok = r#"
+fn id(x: u64) -> u64 ensures { result == x } { return x; }
+fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+fn f(x: u64) -> u64 {
+    if x != 0 {
+        return need_nz(id(x));
+    } else {
+        return 1;
+    }
+}
+fn main() -> u8 { return f(5) as u8; }
+"#;
+        match verify_contracts(&parse_program(guarded_ok).unwrap()).unwrap() {
+            ContractOutcome::Checked(vc) => assert_eq!(vc.obligations, 2),
+            other => panic!("expected Checked(2), got {other:?}"),
+        }
     }
 }
