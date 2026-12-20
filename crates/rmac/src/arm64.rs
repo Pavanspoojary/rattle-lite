@@ -16,6 +16,9 @@ const OP_ADD_REG_X: u32 = 0x8B00_0000;
 const OP_SUB_IMM_X: u32 = 0xD100_0000;
 const OP_SUB_REG_X: u32 = 0xCB00_0000;
 const OP_MUL_X: u32 = 0x9B00_7C00; // MADD Xd, Xn, Xm, XZR
+const OP_SDIV_X: u32 = 0x9AC0_0C00;
+const OP_UDIV_X: u32 = 0x9AC0_0800;
+const OP_MSUB_X: u32 = 0x9B00_8000;
 const OP_CMP_REG_X: u32 = 0xEB00_001F; // SUBS XZR, Xn, Xm
 const OP_CMP_IMM_X: u32 = 0xF100_001F; // SUBS XZR, Xn, #imm12
 const OP_ORR_REG_X: u32 = 0xAA00_0000;
@@ -26,6 +29,8 @@ const OP_STP_PRE_X: u32 = 0xA980_0000; // STP Xt1, Xt2, [SP, #imm]!
 const OP_LDP_POST_X: u32 = 0xA8C0_0000; // LDP Xt1, Xt2, [SP], #imm
 const OP_STR_X_UOFF: u32 = 0xF900_0000;
 const OP_LDR_X_UOFF: u32 = 0xF940_0000;
+const OP_STR_X_REG: u32 = 0xF820_6800;
+const OP_LDR_X_REG: u32 = 0xF860_6800;
 const OP_LDAR_X: u32 = 0xC8DF_FC00;
 const OP_STLR_X: u32 = 0xC89F_FC00;
 const OP_DMB_ISH: u32 = 0xD503_3BBF;
@@ -129,6 +134,29 @@ pub fn enc_mul_x(rd: u32, rn: u32, rm: u32) -> Result<u32, String> {
     Ok(OP_MUL_X | (rm << 16) | (rn << 5) | rd)
 }
 
+pub fn enc_sdiv_x(rd: u32, rn: u32, rm: u32) -> Result<u32, String> {
+    check_gpr(rd)?;
+    check_gpr(rn)?;
+    check_gpr(rm)?;
+    Ok(OP_SDIV_X | (rm << 16) | (rn << 5) | rd)
+}
+
+pub fn enc_udiv_x(rd: u32, rn: u32, rm: u32) -> Result<u32, String> {
+    check_gpr(rd)?;
+    check_gpr(rn)?;
+    check_gpr(rm)?;
+    Ok(OP_UDIV_X | (rm << 16) | (rn << 5) | rd)
+}
+
+/// `MSUB Xd, Xn, Xm, Xa` computes `Xa - (Xn * Xm)` (used for remainder after `SDIV`).
+pub fn enc_msub_x(rd: u32, rn: u32, rm: u32, ra: u32) -> Result<u32, String> {
+    check_gpr(rd)?;
+    check_gpr(rn)?;
+    check_gpr(rm)?;
+    check_gpr(ra)?;
+    Ok(OP_MSUB_X | (rm << 16) | (ra << 10) | (rn << 5) | rd)
+}
+
 pub fn enc_cmp_reg_x(rn: u32, rm: u32) -> Result<u32, String> {
     check_gpr(rn)?;
     check_gpr(rm)?;
@@ -201,6 +229,40 @@ pub fn enc_ldr_x_sp(rt: u32, byte_offset: u16) -> Result<u32, String> {
     }
     let imm12 = (byte_offset / 8) as u32;
     Ok(OP_LDR_X_UOFF | (imm12 << 10) | (SP_REG << 5) | rt)
+}
+
+pub fn enc_str_x_base(rt: u32, rn: u32, byte_offset: u16) -> Result<u32, String> {
+    check_gpr(rt)?;
+    check_gpr(rn)?;
+    if !byte_offset.is_multiple_of(8) || byte_offset > 32760 {
+        return Err(format!("invalid base store offset: {byte_offset}"));
+    }
+    let imm12 = (byte_offset / 8) as u32;
+    Ok(OP_STR_X_UOFF | (imm12 << 10) | (rn << 5) | rt)
+}
+
+pub fn enc_ldr_x_base(rt: u32, rn: u32, byte_offset: u16) -> Result<u32, String> {
+    check_gpr(rt)?;
+    check_gpr(rn)?;
+    if !byte_offset.is_multiple_of(8) || byte_offset > 32760 {
+        return Err(format!("invalid base load offset: {byte_offset}"));
+    }
+    let imm12 = (byte_offset / 8) as u32;
+    Ok(OP_LDR_X_UOFF | (imm12 << 10) | (rn << 5) | rt)
+}
+
+pub fn enc_str_x_reg(rt: u32, rn: u32, rm: u32) -> Result<u32, String> {
+    check_gpr(rt)?;
+    check_gpr(rn)?;
+    check_gpr(rm)?;
+    Ok(OP_STR_X_REG | (rm << 16) | (rn << 5) | rt)
+}
+
+pub fn enc_ldr_x_reg(rt: u32, rn: u32, rm: u32) -> Result<u32, String> {
+    check_gpr(rt)?;
+    check_gpr(rn)?;
+    check_gpr(rm)?;
+    Ok(OP_LDR_X_REG | (rm << 16) | (rn << 5) | rt)
 }
 
 pub fn enc_sub_sp(imm12: u16) -> Result<u32, String> {
@@ -353,5 +415,26 @@ mod tests {
         assert_eq!(enc_dmb_ish(), 0xD503_3BBF);
         assert!(enc_ldar_x(18, 19).is_err());
         assert!(enc_stlr_x(19, 18).is_err());
+    }
+
+    #[test]
+    fn div_rem_and_indexed_memory_match_clang() {
+        assert_eq!(enc_sdiv_x(21, 19, 20).unwrap(), 0x9AD4_0E75);
+        assert_eq!(enc_udiv_x(21, 19, 20).unwrap(), 0x9AD4_0A75);
+        assert_eq!(enc_msub_x(22, 21, 20, 19).unwrap(), 0x9B14_CEB6);
+        assert_eq!(enc_ldr_x_base(20, 19, 0).unwrap(), 0xF940_0274);
+        assert_eq!(enc_str_x_base(20, 19, 0).unwrap(), 0xF900_0274);
+        assert_eq!(enc_ldr_x_reg(20, 19, 21).unwrap(), 0xF875_6A74);
+        assert_eq!(enc_str_x_reg(20, 19, 21).unwrap(), 0xF835_6A74);
+        assert_eq!(enc_bl(2).unwrap(), 0x9400_0002);
+        assert_eq!(enc_ret(), 0xD65F_03C0);
+        // x18 remains hard-blocked across all new encoders.
+        assert!(enc_sdiv_x(18, 19, 20).is_err());
+        assert!(enc_udiv_x(21, 18, 20).is_err());
+        assert!(enc_msub_x(22, 21, 20, 18).is_err());
+        assert!(enc_ldr_x_base(18, 19, 0).is_err());
+        assert!(enc_str_x_base(20, 18, 0).is_err());
+        assert!(enc_ldr_x_reg(20, 19, 18).is_err());
+        assert!(enc_str_x_reg(18, 19, 21).is_err());
     }
 }
