@@ -85,6 +85,30 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
                     out.push(op.clone());
                 }
             }
+            &MirOp::DivU { dst, lhs, rhs } => {
+                if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs))
+                    && b != 0
+                {
+                    let val = a / b;
+                    consts.insert(dst, val);
+                    out.push(MirOp::Const { dst, value: val });
+                } else {
+                    consts.remove(&dst);
+                    out.push(op.clone());
+                }
+            }
+            &MirOp::RemU { dst, lhs, rhs } => {
+                if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs))
+                    && b != 0
+                {
+                    let val = a % b;
+                    consts.insert(dst, val);
+                    out.push(MirOp::Const { dst, value: val });
+                } else {
+                    consts.remove(&dst);
+                    out.push(op.clone());
+                }
+            }
             &MirOp::CmpEq { dst, lhs, rhs } => {
                 if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
                     let val = u64::from(a == b);
@@ -98,6 +122,26 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
             &MirOp::CmpLt { dst, lhs, rhs } => {
                 if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
                     let val = u64::from((a as i64) < (b as i64));
+                    consts.insert(dst, val);
+                    out.push(MirOp::Const { dst, value: val });
+                } else {
+                    consts.remove(&dst);
+                    out.push(op.clone());
+                }
+            }
+            &MirOp::CmpLtU { dst, lhs, rhs } => {
+                if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
+                    let val = u64::from(a < b);
+                    consts.insert(dst, val);
+                    out.push(MirOp::Const { dst, value: val });
+                } else {
+                    consts.remove(&dst);
+                    out.push(op.clone());
+                }
+            }
+            &MirOp::MaskU8 { dst, src } => {
+                if let Some(&a) = consts.get(&src) {
+                    let val = a & 0xFF;
                     consts.insert(dst, val);
                     out.push(MirOp::Const { dst, value: val });
                 } else {
@@ -153,11 +197,18 @@ fn eliminate_dead_consts(ops: &mut Vec<MirOp>) {
             | &MirOp::Mul { dst, lhs, rhs }
             | &MirOp::Div { dst, lhs, rhs }
             | &MirOp::Rem { dst, lhs, rhs }
+            | &MirOp::DivU { dst, lhs, rhs }
+            | &MirOp::RemU { dst, lhs, rhs }
             | &MirOp::CmpEq { dst, lhs, rhs }
-            | &MirOp::CmpLt { dst, lhs, rhs } => {
+            | &MirOp::CmpLt { dst, lhs, rhs }
+            | &MirOp::CmpLtU { dst, lhs, rhs } => {
                 live.insert(dst, false);
                 live.insert(lhs, true);
                 live.insert(rhs, true);
+            }
+            &MirOp::MaskU8 { dst, src } => {
+                live.insert(dst, false);
+                live.insert(src, true);
             }
             &MirOp::SubImm { dst, lhs, .. } => {
                 live.insert(dst, false);
