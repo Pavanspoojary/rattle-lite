@@ -1,0 +1,29 @@
+// Copyright 2026 rattle-lite contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Exercises auto-inlined `stdlib/core.rt` helpers + `while` loop + `/` and `%`.
+// Prints "core-ok\n" and exits 42.
+
+fn main() -> u8 {
+    let a: u64 = min(19, 100);
+    let b: u64 = max(5, 23);
+    let c: u64 = clamp(999, 10, 42);
+    assert_eq_u64(c, 42);
+    let d: u64 = abs_diff(12, 20);
+    assert_eq_u64(d, 8);
+
+    // Sum 1..=5 via while loop (= 15), plus div/rem check (47/5 + 47%5 = 11).
+    let mut i: u64 = 1;
+    let mut sum: u64 = 0;
+    while i <= 5 {
+        sum = sum + i;
+        i = i + 1;
+    }
+    assert_eq_u64(sum, 15);
+    assert_eq_u64((47 / 5) + (47 % 5), 11);
+
+    let out: u64 = a + b;
+    assert_eq_u64(out, c);
+    write("core-ok\n");
+    return out as u8;
+}
