@@ -41,8 +41,7 @@ fn write_exec(path: &Path, bytes: &[u8], sign: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run() -> Result<i32, String> {
-    let args: Vec<String> = std::env::args().collect();
+fn run(args: &[String]) -> Result<i32, String> {
     match args.get(1).map(String::as_str) {
         Some("emit-exit") => {
             let code: u16 = args
@@ -261,7 +260,7 @@ fn run() -> Result<i32, String> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match run(&std::env::args().collect::<Vec<_>>()) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(code) => ExitCode::from(code as u8),
         Err(msg) => {
@@ -269,4 +268,43 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn signed_fib_matches_mir_and_emitted_instructions() {
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/fib.rt");
+    let program = front::parse_program(&fs::read_to_string(src).unwrap()).unwrap();
+    let checked = check::typecheck_and_lower(&program).unwrap();
+    let dir = std::env::temp_dir().join(format!("rmac-fib-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for optimized in [false, true] {
+        let bin = dir.join(if optimized { "optimized" } else { "plain" });
+        let mut args = vec!["rmac".into(), "build".into(), src.into(), bin.to_str().unwrap().into()];
+        let folded;
+        let ops = if optimized {
+            args.push("--opt".into());
+            folded = opt::optimize_and_dce(&checked.ops);
+            &folded
+        } else {
+            &checked.ops
+        };
+        let (stdout, status) = mir::interpret_mir(ops, 100_000).unwrap();
+        assert_eq!(stdout, b"fib10-ok\n");
+        assert_eq!(status, 55);
+        assert_eq!(run(&args).unwrap(), 0);
+        assert!(Command::new("/usr/bin/codesign").args(["--verify", "--strict"])
+            .arg(&bin).status().unwrap().success());
+        let image = fs::read(&bin).unwrap();
+        assert!(macho::inspect_macho(&image).unwrap().safe);
+        let lowered = mir::lower_mir_to_arm64(ops).unwrap();
+        // LC_MAIN points to the first instruction in rmac's thin Mach-O images.
+        let start = macho::entry_offset(&image);
+        assert_eq!(&image[start..start + lowered.code.len()], lowered.code);
+        let native = Command::new(&bin).output().unwrap();
+        assert_eq!(native.stdout, stdout);
+        assert_eq!(native.status.code(), Some(i32::from(status)));
+        fs::remove_file(bin).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
 }
