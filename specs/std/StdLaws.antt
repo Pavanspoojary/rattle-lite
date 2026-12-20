@@ -1,0 +1,54 @@
+-- Copyright 2026 rattle-lite contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Universal (∀-quantified) laws for `stdlib/core.rt` helpers.
+-- Reuses `std.Nat` directly (`min`, `max`, `add_comm`, `le_trans`, `min-le_*`, `le-max_*`, `max-le`).
+
+from std.Nat use ℕ, add_comm, le-max_left, le-max_right, le_trans, max, max-le, min, min-le_left, min-le_right, min_comm, max_comm, max-add-min, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+-- Clamping helper mirroring `stdlib/core.rt`'s `clamp(x, lo, hi)`.
+abbrev pub clamp : ℕ → ℕ → ℕ → ℕ
+clamp x lo hi = max lo (min x hi)
+
+-- Symmetric absolute difference over truncating natural subtraction.
+abbrev pub abs_diff : ℕ → ℕ → ℕ
+abs_diff a b = (a - b) + (b - a)
+
+-- Lower bound: `lo ≤ clamp x lo hi` for ALL `x, lo, hi`.
+pub clamp_ge_lo : (x lo hi : ℕ) → lo ≤ clamp x lo hi
+clamp_ge_lo x lo hi = le-max_left lo (min x hi)
+
+-- Upper bound: whenever `lo ≤ hi`, `clamp x lo hi ≤ hi` for ALL `x`.
+pub clamp_le_hi : {x lo hi : ℕ} → lo ≤ hi → clamp x lo hi ≤ hi
+clamp_le_hi {x} h = max-le h (min-le_right x _)
+
+-- Symmetry of `abs_diff` for ALL `a, b`.
+pub abs_diff_sym : (a b : ℕ) → abs_diff a b ≡ abs_diff b a
+abs_diff_sym a b = add_comm (a - b) (b - a)
+
+-- Ordering between `min` and `max` for ALL `a, b`.
+pub min_le_max : (a b : ℕ) → min a b ≤ max a b
+min_le_max a b = le_trans (min-le_left a b) (le-max_left a b)
+
+-- Re-exported upstream `std.Nat` laws referenced by stdlib docs/checks.
+pub std_min_le_left : (a b : ℕ) → min a b ≤ a
+std_min_le_left = min-le_left
+
+pub std_min_le_right : (a b : ℕ) → min a b ≤ b
+std_min_le_right = min-le_right
+
+pub std_le_max_left : (a b : ℕ) → a ≤ max a b
+std_le_max_left = le-max_left
+
+pub std_le_max_right : (a b : ℕ) → b ≤ max a b
+std_le_max_right = le-max_right
+
+pub std_min_comm : (a b : ℕ) → min a b ≡ min b a
+std_min_comm = min_comm
+
+pub std_max_comm : (a b : ℕ) → max a b ≡ max b a
+std_max_comm = max_comm
+
+pub std_max_add_min : (a b : ℕ) → max a b + min a b ≡ a + b
+std_max_add_min = max-add-min
