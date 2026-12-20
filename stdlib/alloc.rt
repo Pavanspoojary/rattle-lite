@@ -1,0 +1,24 @@
+// Copyright 2026 rattle-lite contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Minimal linear Darwin 16 KiB heap-page helpers (`SYS_mmap` / `SYS_munmap`).
+// Enforced statically by `crates/rmac/src/check.rs` (`Live | Moved | Freed`).
+
+fn page_new() -> PageBuf {
+    let p: PageBuf = alloc_page();
+    return p;
+}
+
+fn page_free(p: PageBuf) -> () {
+    free_page(p);
+}
+
+fn page_get(p: PageBuf) -> u64 {
+    // Callers can also invoke `load(p)` directly without moving `p`.
+    return load(p);
+}
+
+fn page_set(p: PageBuf, v: u64) -> () {
+    // Callers can also invoke `store(p, v)` directly without moving `p`.
+    store(p, v);
+}
