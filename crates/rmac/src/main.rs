@@ -228,8 +228,7 @@ fn run() -> Result<i32, String> {
                 }
             }
 
-            let merged = check::merge_reachable_stdlib(&user_prog, &stdlibs);
-            let checked = check::typecheck_and_lower(&merged)?;
+            let checked = check::typecheck_and_lower(&check::merge_reachable_stdlib(user_prog, stdlibs))?;
             let final_ops = if use_opt {
                 opt::optimize_and_dce(&checked.ops)
             } else {

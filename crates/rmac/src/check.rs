@@ -74,40 +74,30 @@ fn collect_stmt_calls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
 }
 
 /// Merge user program with transitively reachable helpers from stdlib programs.
-pub fn merge_reachable_stdlib(user: &Program, stdlibs: &[Program]) -> Program {
-    let mut all_fns: BTreeMap<String, &FnDef> = BTreeMap::new();
+pub fn merge_reachable_stdlib(mut user: Program, stdlibs: Vec<Program>) -> Program {
+    let mut helpers = BTreeMap::new();
     for lib in stdlibs {
-        for f in &lib.fns {
-            all_fns.insert(f.name.clone(), f);
+        for f in lib.fns {
+            helpers.insert(f.name.clone(), f);
         }
     }
-    let user_names: BTreeSet<String> = user.fns.iter().map(|f| f.name.clone()).collect();
     for f in &user.fns {
-        all_fns.insert(f.name.clone(), f);
+        helpers.remove(&f.name);
     }
-
-    let mut visited: BTreeSet<String> = user_names.clone();
-    let mut queue: Vec<String> = user_names.into_iter().collect();
-    let mut extras = Vec::new();
-    while let Some(name) = queue.pop() {
-        if let Some(f) = all_fns.get(&name) {
-            let mut called = BTreeSet::new();
-            collect_stmt_calls(&f.body, &mut called);
-            for c in called {
-                if !visited.contains(&c)
-                    && let Some(callee) = all_fns.get(&c)
-                {
-                    visited.insert(c.clone());
-                    queue.push(c);
-                    extras.push((*callee).clone());
-                }
+    // Preserve the name order used for function IDs. Removing a helper marks it visited.
+    let mut queue: Vec<_> = (0..user.fns.len()).collect();
+    queue.sort_unstable_by_key(|&i| &user.fns[i].name);
+    while let Some(i) = queue.pop() {
+        let mut called = BTreeSet::new();
+        collect_stmt_calls(&user.fns[i].body, &mut called);
+        for name in called {
+            if let Some(helper) = helpers.remove(&name) {
+                queue.push(user.fns.len());
+                user.fns.push(helper);
             }
         }
     }
-
-    let mut fns = user.fns.clone();
-    fns.extend(extras);
-    Program { fns }
+    user
 }
 
 fn check_contract_expr(
@@ -864,6 +854,23 @@ mod tests {
     use super::*;
     use crate::front::parse_program;
     use crate::mir::interpret_mir;
+
+    #[test]
+    fn reachable_helpers_preserve_user_overrides_and_terminate_on_cycles() {
+        let user = parse_program("
+            fn main() -> u8 { return a(); }
+            fn local() -> u8 { return 1; }
+        ").unwrap();
+        let lib = parse_program("
+            fn a() -> u8 { return b() + local(); }
+            fn b() -> u8 { return a(); }
+            fn local() -> u8 { return unused(); }
+            fn unused() -> u8 { return 0; }
+        ").unwrap();
+        let merged = merge_reachable_stdlib(user, vec![lib]);
+        let names: Vec<_> = merged.fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["main", "local", "a", "b"]);
+    }
 
     #[test]
     fn rejects_use_after_free_compile_time() {
