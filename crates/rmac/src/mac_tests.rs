@@ -228,3 +228,134 @@ fn fixed_width_matches_mir_opt_and_native() {
     assert!(run(&["rmac".into(), "build".into(), false_rt.display().to_string(), false_bin.display().to_string()]).is_err());
     assert!(!false_bin.exists());
 }
+
+#[test]
+#[ignore = "requires AnTT, the sibling Rattle checkout and macOS signing tools"]
+fn rl01_nonzero_obligations_and_sentinels_plain_and_opt() {
+    let tmp = std::env::temp_dir().join(format!("rmac-rl01-{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let _scratch = Scratch(tmp.clone());
+
+    let bad_cases: &[(&str, &str, &str)] = &[
+        (
+            "u8_param_256",
+            "fn need_nz_u8(x: u8) -> u8 requires { x != 0 } { return x; }
+             fn main() -> u8 { return need_nz_u8(256); }",
+            "call_main_0_req_0",
+        ),
+        (
+            "nested_zero",
+            "fn id(x: u64) -> u64 ensures { result == x } { return x; }
+             fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+             fn main() -> u8 { return need_nz(id(0)) as u8; }",
+            "call_main_0_req_0",
+        ),
+        (
+            "branch_assign_zero",
+            "fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+             fn f(flag: bool) -> u64 {
+               let mut x: u64 = 1;
+               if flag { x = 0; }
+               return need_nz(x);
+             }
+             fn main() -> u8 { return f(true) as u8; }",
+            "unavailable",
+        ),
+        (
+            "branch_shadow_zero",
+            "fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+             fn f(flag: bool, x: u64) -> u64 requires { x != 0 } {
+               if flag { let x: u64 = 0; return need_nz(x); } else { return need_nz(x); }
+             }
+             fn main() -> u8 { return f(true, 5) as u8; }",
+            "call_f_0_req_0",
+        ),
+        (
+            "unsupported_unmodeled",
+            "fn unmodeled(x: u64) -> u64 { return x; }
+             fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+             fn main() -> u8 { return need_nz(unmodeled(1)) as u8; }",
+            "not modeled",
+        ),
+    ];
+
+    for (name, src, needle) in bad_cases {
+        let rt = tmp.join(format!("{name}.rt"));
+        fs::write(&rt, src).unwrap();
+        for optimized in [false, true] {
+            let tag = if optimized { "opt" } else { "plain" };
+            let bin = tmp.join(format!("{name}-{tag}.bin"));
+            let proof = tmp.join(format!("{name}-{tag}.antt"));
+            fs::write(&bin, b"sentinel-bin").unwrap();
+            fs::write(&proof, b"sentinel-proof").unwrap();
+            let mut args = vec![
+                "rmac".into(),
+                "build".into(),
+                rt.display().to_string(),
+                bin.display().to_string(),
+                "--checked-proof".into(),
+                proof.display().to_string(),
+            ];
+            if optimized {
+                args.push("--opt".into());
+            }
+            let err = run(&args).expect_err(&format!("{name}/{tag} must fail"));
+            assert!(err.contains(needle), "{name}/{tag}: expected '{needle}' in: {err}");
+            assert_eq!(fs::read(&bin).unwrap(), b"sentinel-bin", "{name}/{tag}: bin overwritten");
+            assert_eq!(fs::read(&proof).unwrap(), b"sentinel-proof", "{name}/{tag}: proof overwritten");
+        }
+    }
+
+    // Valid guarded counterpart + u8 call-arg narrowing agreement across all backends.
+    let ok_cases: &[(&str, &str, u8)] = &[
+        (
+            "guarded_nz",
+            "fn id(x: u64) -> u64 ensures { result == x } { return x; }
+             fn need_nz(x: u64) -> u64 requires { x != 0 } { return x; }
+             fn f(x: u64) -> u64 {
+               if x != 0 { return need_nz(id(x)); } else { return 1; }
+             }
+             fn main() -> u8 { return f(5) as u8; }",
+            5,
+        ),
+        (
+            "u8_call_narrow_257",
+            "fn id_u8(x: u8) -> u8 ensures { result == x } { return x; }
+             fn main() -> u8 {
+               if (id_u8(257) as u64) == 1 { return 42; } else { return 7; }
+             }",
+            42,
+        ),
+    ];
+
+    for (name, src, expected) in ok_cases {
+        let prog = front::parse_program(src).unwrap();
+        let checked = check::typecheck_and_lower(&prog).unwrap();
+        let (_, plain_code) = mir::interpret_mir(&checked.ops, 100_000).unwrap();
+        let (_, opt_code) = mir::interpret_mir(&opt::optimize_mir(&checked.ops), 100_000).unwrap();
+        assert_eq!(plain_code, *expected, "{name}: plain mir");
+        assert_eq!(opt_code, *expected, "{name}: opt mir");
+
+        let rt = tmp.join(format!("{name}.rt"));
+        fs::write(&rt, src).unwrap();
+        for optimized in [false, true] {
+            let tag = if optimized { "opt" } else { "plain" };
+            let bin = tmp.join(format!("{name}-{tag}.bin"));
+            let proof = tmp.join(format!("{name}-{tag}.antt"));
+            let mut args = vec![
+                "rmac".into(),
+                "build".into(),
+                rt.display().to_string(),
+                bin.display().to_string(),
+                "--checked-proof".into(),
+                proof.display().to_string(),
+            ];
+            if optimized {
+                args.push("--opt".into());
+            }
+            assert_eq!(run(&args).unwrap(), 0, "{name}/{tag}: build failed");
+            let res = sandbox::run_sandboxed(&bin).unwrap();
+            assert_eq!(res.status.code(), Some(*expected as i32), "{name}/{tag}: {res:?}");
+        }
+    }
+}
