@@ -229,7 +229,7 @@ fn run(args: &[String]) -> Result<i32, String> {
                     src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("rt_program"),
                     &lowered,
                 );
-                if let Some(vc) = &verified_contracts {
+                if let contracts::ContractOutcome::Checked(vc) = &verified_contracts {
                     antt.push_str(&format!(
                         "\n-- contracts verified by AnTT (unbounded Nat model): {} obligation(s)\n",
                         vc.obligations
@@ -239,12 +239,20 @@ fn run(args: &[String]) -> Result<i32, String> {
                         antt.push_str(thm);
                         antt.push('\n');
                     }
+                } else if matches!(verified_contracts, contracts::ContractOutcome::ZeroObligations) {
+                    antt.push_str("\n-- contracts: clauses present, 0 reachable obligations checked\n");
                 }
                 fs::write(p, antt).map_err(|e| e.to_string())?;
                 println!("emitted proof source (unchecked): {}", p.display());
             }
-            if let Some(vc) = &verified_contracts {
-                println!("contracts verified by AnTT: {} obligation(s)", vc.obligations);
+            match &verified_contracts {
+                contracts::ContractOutcome::Checked(vc) => {
+                    println!("contracts verified by AnTT: {} obligation(s)", vc.obligations);
+                }
+                contracts::ContractOutcome::ZeroObligations => {
+                    println!("contracts: clauses present, 0 reachable obligations checked");
+                }
+                contracts::ContractOutcome::NoClauses => {}
             }
             println!(
                 "built: {} ({} bytes, {} A64 words, {} fns)",

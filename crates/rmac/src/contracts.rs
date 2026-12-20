@@ -2,15 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Translate `.rt` `requires`/`ensures` contracts into real AnTT proof obligations
-//! over `Prim.Native.Nat` (unbounded natural arithmetic) and fail closed via `antt check`.
-//!
-//! Scope (honest boundary):
-//! - Models `u8`, `u64`, and `bool` expressions with unbounded `ℕ` arithmetic
-//!   (64-bit overflow and division-by-zero traps are not modeled; `as u8` models `% 256`).
-//! - Proves `ensures` for pure total functions (no `while`, mutation, `PageBuf`, `i64`, or recursion).
-//! - Proves `requires` at every call site whose arguments and active branch guards are pure.
-//! - Rejects compilation whenever AnTT rejects a proof obligation, emits a hole, or encounters
-//!   a contract that falls outside the modeled subset.
+//! over `Prim.Native.Nat` (unbounded natural arithmetic until Stage 2 modular width)
+//! and fail closed using `antt report --no-cache` with a strict zero-dependency JSON parser.
 
 use crate::front::{BinOp, Expr, FnDef, Program, Stmt, Ty};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,10 +11,119 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Debug)]
+pub enum ContractOutcome {
+    /// Program contains no `requires` or `ensures` clauses; AnTT was not launched.
+    NoClauses,
+    /// Program contains contract clauses (e.g. uncalled `requires`-only helper) but zero reachable obligations.
+    ZeroObligations,
+    /// Real AnTT obligations were emitted and strictly verified.
+    Checked(VerifiedContracts),
+}
+
+#[derive(Debug)]
 pub struct VerifiedContracts {
     pub module_source: String,
     pub obligations: usize,
     pub theorems: Vec<String>,
+    pub expected_decls: Vec<String>,
+}
+
+/// Tracks which AnTT symbols are actually emitted so generated modules have zero unused imports.
+#[derive(Default)]
+struct Imports {
+    nat: BTreeSet<&'static str>,
+    native_bool: BTreeSet<&'static str>,
+    std_bool: BTreeSet<&'static str>,
+    std_logic: BTreeSet<&'static str>,
+    std_path: BTreeSet<&'static str>,
+}
+
+impl Imports {
+    fn nat(&mut self, s: &'static str) -> &'static str {
+        self.nat.insert(s);
+        s
+    }
+    fn nb(&mut self, s: &'static str) -> &'static str {
+        self.native_bool.insert(s);
+        s
+    }
+    fn sb(&mut self, s: &'static str) -> &'static str {
+        self.std_bool.insert(s);
+        s
+    }
+    fn sl(&mut self, s: &'static str) -> &'static str {
+        self.std_logic.insert(s);
+        s
+    }
+    fn sp(&mut self, s: &'static str) -> &'static str {
+        self.std_path.insert(s);
+        s
+    }
+    fn render(&self) -> String {
+        let mut out = String::new();
+        for (module, set) in [
+            ("Prim.Native.Nat", &self.nat),
+            ("native.Bool", &self.native_bool),
+            ("std.Bool", &self.std_bool),
+            ("std.Logic", &self.std_logic),
+            ("std.Path", &self.std_path),
+        ] {
+            if !set.is_empty() {
+                let items: Vec<&str> = set.iter().copied().collect();
+                out.push_str(&format!("from {module} use {}\n", items.join(", ")));
+            }
+        }
+        out
+    }
+    fn from_emitted(body: &str) -> Self {
+        let mut imp = Self::default();
+        let has_word = |tok: &str| {
+            let mut rest = body;
+            while let Some(idx) = rest.find(tok) {
+                let before = rest[..idx].chars().next_back();
+                let after = rest[idx + tok.len()..].chars().next();
+                let is_id = |c: char| c.is_alphanumeric() || c == '_';
+                if !before.is_some_and(is_id) && !after.is_some_and(is_id) {
+                    return true;
+                }
+                rest = &rest[idx + tok.len()..];
+            }
+            false
+        };
+        for sym in ["ℕ", "◌+◌", "◌-◌", "◌*◌", "◌/◌", "◌%◌", "◌≤◌", "◌<◌"] {
+            let needle = match sym {
+                "◌+◌" => " + ",
+                "◌-◌" => " - ",
+                "◌*◌" => " * ",
+                "◌/◌" => " / ",
+                "◌%◌" => " % ",
+                "◌≤◌" => " ≤ ",
+                "◌<◌" => " < ",
+                other => other,
+            };
+            if body.contains(needle) {
+                imp.nat.insert(sym);
+            }
+        }
+        for sym in ["leb", "ltb", "eqb"] {
+            if has_word(sym) {
+                imp.native_bool.insert(sym);
+            }
+        }
+        for sym in ["Bool", "cond", "false", "not", "true"] {
+            if has_word(sym) {
+                imp.std_bool.insert(sym);
+            }
+        }
+        if body.contains("≢") {
+            imp.std_logic.insert("◌≢◌");
+        }
+        if body.contains("≡") {
+            imp.std_path.insert("◌≡◌");
+        }
+        imp
+    }
 }
 
 struct ScratchDir(PathBuf);
@@ -42,10 +144,10 @@ fn is_modeled_ty(ty: &Ty) -> bool {
     matches!(ty, Ty::U8 | Ty::U64 | Ty::Bool)
 }
 
-fn antt_ty(ty: &Ty) -> Result<&'static str, String> {
+fn antt_ty(ty: &Ty, imp: &mut Imports) -> Result<&'static str, String> {
     match ty {
-        Ty::U8 | Ty::U64 => Ok("ℕ"),
-        Ty::Bool => Ok("Bool"),
+        Ty::U8 | Ty::U64 => Ok(imp.nat("ℕ")),
+        Ty::Bool => Ok(imp.sb("Bool")),
         other => Err(format!("unsupported contract type {other:?} (only u8, u64, bool)")),
     }
 }
@@ -55,6 +157,17 @@ fn fn_sym(name: &str) -> String {
 }
 
 fn antt_binop(op: BinOp) -> Option<&'static str> {
+    match op {
+        BinOp::Add => Some("◌+◌"),
+        BinOp::Sub => Some("◌-◌"),
+        BinOp::Mul => Some("◌*◌"),
+        BinOp::Div => Some("◌/◌"),
+        BinOp::Rem => Some("◌%◌"),
+        _ => None,
+    }
+}
+
+fn binop_sym(op: BinOp) -> Option<&'static str> {
     match op {
         BinOp::Add => Some("+"),
         BinOp::Sub => Some("-"),
@@ -67,7 +180,7 @@ fn antt_binop(op: BinOp) -> Option<&'static str> {
 
 fn expr_val_ty(
     e: &Expr,
-    env: &BTreeMap<String, (String, Ty)>,
+    env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
     fn_sigs: &BTreeMap<String, &FnDef>,
 ) -> Result<Ty, String> {
     match e {
@@ -81,7 +194,7 @@ fn expr_val_ty(
         Expr::Str(_) => Err("string literal is outside Nat contract model".to_string()),
         Expr::Var(name) => env
             .get(name)
-            .map(|(_, ty)| ty.clone())
+            .map(|(_, ty, _)| ty.clone())
             .ok_or_else(|| format!("variable '{name}' is unavailable in pure contract context")),
         Expr::Binary { op, lhs, rhs } => {
             let lt = expr_val_ty(lhs, env, fn_sigs)?;
@@ -121,49 +234,83 @@ fn expr_val_ty(
     }
 }
 
+/// Collects the set of source-level variable names referenced by a translated expression.
+fn expr_deps(e: &Expr, env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Var(name) => {
+            out.insert(name.clone());
+            if let Some((_, _, deps)) = env.get(name) {
+                out.extend(deps.iter().cloned());
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_deps(lhs, env, out);
+            expr_deps(rhs, env, out);
+        }
+        Expr::Cast { expr, .. } => expr_deps(expr, env, out),
+        Expr::Call { args, .. } => {
+            for a in args {
+                expr_deps(a, env, out);
+            }
+        }
+        Expr::Int(_) | Expr::Bool(_) | Expr::Str(_) => {}
+    }
+}
+
 fn translate_val(
     e: &Expr,
-    env: &BTreeMap<String, (String, Ty)>,
+    env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
     fn_sigs: &BTreeMap<String, &FnDef>,
     modeled_fns: &BTreeSet<String>,
+    imp: &mut Imports,
 ) -> Result<String, String> {
     match e {
         Expr::Int(n) => {
             if *n < 0 {
                 return Err(format!("negative integer {n} is outside Nat contract model"));
             }
+            imp.nat("ℕ");
             Ok(n.to_string())
         }
-        Expr::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        Expr::Bool(b) => Ok(imp.sb(if *b { "true" } else { "false" }).to_string()),
         Expr::Str(_) => Err("string literal is outside Nat contract model".to_string()),
         Expr::Var(name) => env
             .get(name)
-            .map(|(v, _)| v.clone())
+            .map(|(v, _, _)| v.clone())
             .ok_or_else(|| format!("variable '{name}' is unavailable in pure contract context")),
         Expr::Binary { op, lhs, rhs } => {
-            let l = translate_val(lhs, env, fn_sigs, modeled_fns)?;
-            let r = translate_val(rhs, env, fn_sigs, modeled_fns)?;
-            if let Some(sym) = antt_binop(*op) {
+            let l = translate_val(lhs, env, fn_sigs, modeled_fns, imp)?;
+            let r = translate_val(rhs, env, fn_sigs, modeled_fns, imp)?;
+            if let (Some(name), Some(sym)) = (antt_binop(*op), binop_sym(*op)) {
+                imp.nat(name);
                 return Ok(format!("({l} {sym} {r})"));
             }
             let lt = expr_val_ty(lhs, env, fn_sigs)?;
             match (op, lt) {
-                (BinOp::Lt, _) => Ok(format!("(ltb {l} {r})")),
-                (BinOp::Le, _) => Ok(format!("(leb {l} {r})")),
-                (BinOp::Gt, _) => Ok(format!("(ltb {r} {l})")),
-                (BinOp::Ge, _) => Ok(format!("(leb {r} {l})")),
-                (BinOp::Eq, Ty::U8 | Ty::U64) => Ok(format!("(eqb {l} {r})")),
-                (BinOp::Ne, Ty::U8 | Ty::U64) => Ok(format!("(not (eqb {l} {r}))")),
+                (BinOp::Lt, _) => Ok(format!("({} {l} {r})", imp.nb("ltb"))),
+                (BinOp::Le, _) => Ok(format!("({} {l} {r})", imp.nb("leb"))),
+                (BinOp::Gt, _) => Ok(format!("({} {r} {l})", imp.nb("ltb"))),
+                (BinOp::Ge, _) => Ok(format!("({} {r} {l})", imp.nb("leb"))),
+                (BinOp::Eq, Ty::U8 | Ty::U64) => Ok(format!("({} {l} {r})", imp.nb("eqb"))),
+                (BinOp::Ne, Ty::U8 | Ty::U64) => {
+                    Ok(format!("({} ({} {l} {r}))", imp.sb("not"), imp.nb("eqb")))
+                }
                 _ => Err(format!("unsupported boolean binary op {op:?} in contract value")),
             }
         }
         Expr::Cast { expr, ty } => {
-            let inner = translate_val(expr, env, fn_sigs, modeled_fns)?;
+            let inner = translate_val(expr, env, fn_sigs, modeled_fns, imp)?;
             let src = expr_val_ty(expr, env, fn_sigs)?;
             match (src.clone(), ty) {
-                (Ty::U8 | Ty::U64, Ty::U8) => Ok(format!("({inner} % 256)")),
+                (Ty::U8 | Ty::U64, Ty::U8) => {
+                    imp.nat("◌%◌");
+                    Ok(format!("({inner} % 256)"))
+                }
                 (Ty::U8 | Ty::U64, Ty::U64) => Ok(inner),
-                (Ty::Bool, Ty::U8 | Ty::U64) => Ok(format!("(cond {inner} 1 0)")),
+                (Ty::Bool, Ty::U8 | Ty::U64) => {
+                    imp.sb("cond");
+                    Ok(format!("(cond {inner} 1 0)"))
+                }
                 _ => Err(format!("unsupported cast {src:?} as {ty:?} in contract")),
             }
         }
@@ -173,7 +320,7 @@ fn translate_val(
             }
             let mut out = fn_sym(name);
             for a in args {
-                let va = translate_val(a, env, fn_sigs, modeled_fns)?;
+                let va = translate_val(a, env, fn_sigs, modeled_fns, imp)?;
                 out.push(' ');
                 out.push_str(&va);
             }
@@ -185,34 +332,59 @@ fn translate_val(
 fn translate_prop(
     e: &Expr,
     negated: bool,
-    env: &BTreeMap<String, (String, Ty)>,
+    env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
     fn_sigs: &BTreeMap<String, &FnDef>,
     modeled_fns: &BTreeSet<String>,
+    imp: &mut Imports,
 ) -> Result<String, String> {
     match e {
-        Expr::Bool(b) => Ok(if *b ^ negated {
-            "(true ≡ true)".to_string()
-        } else {
-            "(false ≡ true)".to_string()
-        }),
+        Expr::Bool(b) => {
+            let eq = imp.sp("◌≡◌");
+            let bool_ty = imp.sb("Bool");
+            let lhs = imp.sb(if *b ^ negated { "true" } else { "false" });
+            let rhs = imp.sb("true");
+            Ok(format!("({eq} {{A = {bool_ty}}} {lhs} {rhs})"))
+        }
         Expr::Binary { op, lhs, rhs } => {
-            let l = translate_val(lhs, env, fn_sigs, modeled_fns)?;
-            let r = translate_val(rhs, env, fn_sigs, modeled_fns)?;
+            let lt = expr_val_ty(lhs, env, fn_sigs)?;
+            let l = translate_val(lhs, env, fn_sigs, modeled_fns, imp)?;
+            let r = translate_val(rhs, env, fn_sigs, modeled_fns, imp)?;
             let eff = match (op, negated) {
-                (BinOp::Eq, false) | (BinOp::Ne, true) => "≡",
-                (BinOp::Ne, false) | (BinOp::Eq, true) => "≢",
-                (BinOp::Lt, false) | (BinOp::Ge, true) => "<",
-                (BinOp::Le, false) | (BinOp::Gt, true) => "≤",
-                (BinOp::Gt, false) | (BinOp::Le, true) => return Ok(format!("({r} < {l})")),
-                (BinOp::Ge, false) | (BinOp::Lt, true) => return Ok(format!("({r} ≤ {l})")),
+                (BinOp::Eq, false) | (BinOp::Ne, true) => {
+                    let eq = imp.sp("◌≡◌");
+                    let ty = antt_ty(&lt, imp)?;
+                    return Ok(format!("({eq} {{A = {ty}}} {l} {r})"));
+                }
+                (BinOp::Ne, false) | (BinOp::Eq, true) => {
+                    imp.sl("◌≢◌");
+                    "≢"
+                }
+                (BinOp::Lt, false) | (BinOp::Ge, true) => {
+                    imp.nat("◌<◌");
+                    "<"
+                }
+                (BinOp::Le, false) | (BinOp::Gt, true) => {
+                    imp.nat("◌≤◌");
+                    "≤"
+                }
+                (BinOp::Gt, false) | (BinOp::Le, true) => {
+                    imp.nat("◌<◌");
+                    return Ok(format!("({r} < {l})"));
+                }
+                (BinOp::Ge, false) | (BinOp::Lt, true) => {
+                    imp.nat("◌≤◌");
+                    return Ok(format!("({r} ≤ {l})"));
+                }
                 _ => return Err(format!("expected boolean proposition, found {op:?}")),
             };
             Ok(format!("({l} {eff} {r})"))
         }
         other => {
-            let v = translate_val(other, env, fn_sigs, modeled_fns)?;
-            let target = if negated { "false" } else { "true" };
-            Ok(format!("({v} ≡ {target})"))
+            let v = translate_val(other, env, fn_sigs, modeled_fns, imp)?;
+            let eq = imp.sp("◌≡◌");
+            let bool_ty = imp.sb("Bool");
+            let target = imp.sb(if negated { "false" } else { "true" });
+            Ok(format!("({eq} {{A = {bool_ty}}} {v} {target})"))
         }
     }
 }
@@ -223,6 +395,8 @@ fn ensure_modeled(
     visiting: &mut BTreeSet<String>,
     modeled: &mut BTreeSet<String>,
     defs: &mut Vec<String>,
+    expected_decls: &mut Vec<String>,
+    imp: &mut Imports,
     next_id: &mut usize,
 ) -> Result<(), String> {
     if modeled.contains(name) {
@@ -241,11 +415,10 @@ fn ensure_modeled(
         ));
     }
 
-    // First model callees in topological order.
     let mut called = BTreeSet::new();
     collect_calls_in_stmts(&f.body, &mut called);
     for c in called {
-        ensure_modeled(&c, fn_sigs, visiting, modeled, defs, next_id)?;
+        ensure_modeled(&c, fn_sigs, visiting, modeled, defs, expected_decls, imp, next_id)?;
     }
 
     let mut env = BTreeMap::new();
@@ -253,13 +426,13 @@ fn ensure_modeled(
     let mut param_names = Vec::new();
     for p in &f.params {
         let pv = format!("p_{}", p.name);
-        sig_parts.push(antt_ty(&p.ty)?);
+        sig_parts.push(antt_ty(&p.ty, imp)?);
         param_names.push(pv.clone());
-        env.insert(p.name.clone(), (pv, p.ty.clone()));
+        env.insert(p.name.clone(), (pv, p.ty.clone(), BTreeSet::new()));
     }
-    sig_parts.push(antt_ty(&f.ret_ty)?);
+    sig_parts.push(antt_ty(&f.ret_ty, imp)?);
 
-    let body = translate_pure_block(&f.body, &env, fn_sigs, modeled, next_id)
+    let body = translate_pure_block(&f.body, &env, fn_sigs, modeled, imp, next_id)
         .map_err(|e| format!("cannot verify ensures on fn '{name}': {e}"))?;
 
     let sym = fn_sym(name);
@@ -272,6 +445,7 @@ fn ensure_modeled(
         "abbrev pub {sym} : {}\n{lhs} = {body}\n",
         sig_parts.join(" → ")
     ));
+    expected_decls.push(sym);
     visiting.remove(name);
     modeled.insert(name.to_string());
     Ok(())
@@ -279,9 +453,10 @@ fn ensure_modeled(
 
 fn translate_pure_block(
     stmts: &[Stmt],
-    env: &BTreeMap<String, (String, Ty)>,
+    env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
     fn_sigs: &BTreeMap<String, &FnDef>,
     modeled: &BTreeSet<String>,
+    imp: &mut Imports,
     next_id: &mut usize,
 ) -> Result<String, String> {
     let Some((first, rest)) = stmts.split_first() else {
@@ -303,26 +478,27 @@ fn translate_pure_block(
                 }
                 None => expr_val_ty(init, env, fn_sigs)?,
             };
-            let iv = translate_val(init, env, fn_sigs, modeled)?;
+            let iv = translate_val(init, env, fn_sigs, modeled, imp)?;
             let id = *next_id;
             *next_id += 1;
             let antt_name = format!("v_{id}_{name}");
             let mut next_env = env.clone();
-            next_env.insert(name.clone(), (antt_name.clone(), init_ty));
-            let tail = translate_pure_block(rest, &next_env, fn_sigs, modeled, next_id)?;
+            next_env.insert(name.clone(), (antt_name.clone(), init_ty, BTreeSet::new()));
+            let tail = translate_pure_block(rest, &next_env, fn_sigs, modeled, imp, next_id)?;
             Ok(format!("let {antt_name} = {iv} in {tail}"))
         }
-        Stmt::Return(Some(e)) => translate_val(e, env, fn_sigs, modeled),
+        Stmt::Return(Some(e)) => translate_val(e, env, fn_sigs, modeled, imp),
         Stmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            let c = translate_val(cond, env, fn_sigs, modeled)?;
+            let c = translate_val(cond, env, fn_sigs, modeled, imp)?;
             let t_stmts: Vec<Stmt> = then_body.iter().chain(rest).cloned().collect();
             let e_stmts: Vec<Stmt> = else_body.iter().chain(rest).cloned().collect();
-            let t = translate_pure_block(&t_stmts, env, fn_sigs, modeled, next_id)?;
-            let e = translate_pure_block(&e_stmts, env, fn_sigs, modeled, next_id)?;
+            let t = translate_pure_block(&t_stmts, env, fn_sigs, modeled, imp, next_id)?;
+            let e = translate_pure_block(&e_stmts, env, fn_sigs, modeled, imp, next_id)?;
+            imp.sb("cond");
             Ok(format!("(cond {c} ({t}) ({e}))"))
         }
         Stmt::While { .. } => Err("while loop requires loop invariant (not yet modeled)".to_string()),
@@ -376,203 +552,6 @@ fn collect_calls_in_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     }
 }
 
-fn emit_call_obligations_in_expr(
-    caller: &FnDef,
-    e: &Expr,
-    ctx_params: &[(String, &'static str)],
-    env: &BTreeMap<String, (String, Ty)>,
-    assums: &[String],
-    fn_sigs: &BTreeMap<String, &FnDef>,
-    modeled: &BTreeSet<String>,
-    call_idx: &mut usize,
-    theorems: &mut Vec<String>,
-    names: &mut Vec<String>,
-) -> Result<(), String> {
-    match e {
-        Expr::Binary { lhs, rhs, .. } => {
-            emit_call_obligations_in_expr(
-                caller, lhs, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-            )?;
-            emit_call_obligations_in_expr(
-                caller, rhs, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-            )?;
-        }
-        Expr::Cast { expr, .. } => {
-            emit_call_obligations_in_expr(
-                caller, expr, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-            )?;
-        }
-        Expr::Call { name, args } => {
-            for a in args {
-                emit_call_obligations_in_expr(
-                    caller, a, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-                )?;
-            }
-            if let Some(callee) = fn_sigs.get(name)
-                && !callee.requires.is_empty()
-            {
-                let mut callee_env = BTreeMap::new();
-                for (p, a) in callee.params.iter().zip(args) {
-                    if !is_modeled_ty(&p.ty) {
-                        return Err(format!(
-                            "cannot verify call '{}' in fn '{}': parameter '{}' has unsupported type {:?}",
-                            callee.name, caller.name, p.name, p.ty
-                        ));
-                    }
-                    let av = translate_val(a, env, fn_sigs, modeled).map_err(|e| {
-                        format!(
-                            "cannot verify requires of '{}' called from '{}': {e}",
-                            callee.name, caller.name
-                        )
-                    })?;
-                    callee_env.insert(p.name.clone(), (av, p.ty.clone()));
-                }
-                let idx = *call_idx;
-                *call_idx += 1;
-                for (r, req) in callee.requires.iter().enumerate() {
-                    let goal = translate_prop(req, false, &callee_env, fn_sigs, modeled).map_err(|e| {
-                        format!(
-                            "cannot verify requires #{r} of '{}' called from '{}': {e}",
-                            callee.name, caller.name
-                        )
-                    })?;
-                    let thm = format!("call_{}_{idx}_req_{r}", caller.name);
-                    theorems.push(format_theorem(&thm, ctx_params, assums, &goal));
-                    names.push(thm);
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_call_obligations_in_stmts(
-    caller: &FnDef,
-    stmts: &[Stmt],
-    ctx_params: &mut Vec<(String, &'static str)>,
-    env: &mut BTreeMap<String, (String, Ty)>,
-    assums: &mut Vec<String>,
-    fn_sigs: &BTreeMap<String, &FnDef>,
-    modeled: &BTreeSet<String>,
-    call_idx: &mut usize,
-    theorems: &mut Vec<String>,
-    names: &mut Vec<String>,
-) -> Result<(), String> {
-    for s in stmts {
-        match s {
-            Stmt::Let {
-                name,
-                mutable,
-                ty,
-                init,
-            } => {
-                emit_call_obligations_in_expr(
-                    caller, init, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-                )?;
-                if !mutable
-                    && let Ok(val) = translate_val(init, env, fn_sigs, modeled)
-                    && let Ok(val_ty) = ty
-                        .clone()
-                        .map_or_else(|| expr_val_ty(init, env, fn_sigs), Ok)
-                    && is_modeled_ty(&val_ty)
-                {
-                    env.insert(name.clone(), (val, val_ty));
-                } else {
-                    env.remove(name);
-                }
-            }
-            Stmt::Assign { name, val } => {
-                emit_call_obligations_in_expr(
-                    caller, val, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-                )?;
-                env.remove(name);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                emit_call_obligations_in_expr(
-                    caller, cond, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-                )?;
-                let mut then_assums = assums.clone();
-                if let Ok(p) = translate_prop(cond, false, env, fn_sigs, modeled) {
-                    then_assums.push(p);
-                }
-                let mut then_env = env.clone();
-                emit_call_obligations_in_stmts(
-                    caller,
-                    then_body,
-                    ctx_params,
-                    &mut then_env,
-                    &mut then_assums,
-                    fn_sigs,
-                    modeled,
-                    call_idx,
-                    theorems,
-                    names,
-                )?;
-                let mut else_assums = assums.clone();
-                if let Ok(p) = translate_prop(cond, true, env, fn_sigs, modeled) {
-                    else_assums.push(p);
-                }
-                let mut else_env = env.clone();
-                emit_call_obligations_in_stmts(
-                    caller,
-                    else_body,
-                    ctx_params,
-                    &mut else_env,
-                    &mut else_assums,
-                    fn_sigs,
-                    modeled,
-                    call_idx,
-                    theorems,
-                    names,
-                )?;
-                // Variables mutated in either branch are no longer guaranteed unchanged.
-                env.retain(|k, v| then_env.get(k) == Some(v) && else_env.get(k) == Some(v));
-            }
-            Stmt::While { cond, body } => {
-                // Inside a loop body, any variable reassigned anywhere in the body loses its entry value.
-                let mut mutated = BTreeSet::new();
-                collect_assigned(body, &mut mutated);
-                for m in mutated {
-                    env.remove(&m);
-                }
-                emit_call_obligations_in_expr(
-                    caller, cond, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-                )?;
-                let mut body_assums = assums.clone();
-                if let Ok(p) = translate_prop(cond, false, env, fn_sigs, modeled) {
-                    body_assums.push(p);
-                }
-                let mut body_env = env.clone();
-                emit_call_obligations_in_stmts(
-                    caller,
-                    body,
-                    ctx_params,
-                    &mut body_env,
-                    &mut body_assums,
-                    fn_sigs,
-                    modeled,
-                    call_idx,
-                    theorems,
-                    names,
-                )?;
-            }
-            Stmt::Return(Some(e)) | Stmt::Expr(e) => {
-                emit_call_obligations_in_expr(
-                    caller, e, ctx_params, env, assums, fn_sigs, modeled, call_idx, theorems, names,
-                )?;
-            }
-            Stmt::Return(None) => {}
-        }
-    }
-    Ok(())
-}
-
 fn collect_assigned(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     for s in stmts {
         match s {
@@ -593,10 +572,224 @@ fn collect_assigned(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     }
 }
 
+#[derive(Clone)]
+struct Assum {
+    prop: String,
+    deps: BTreeSet<String>,
+}
+
+fn drop_stale_assums(assums: &mut Vec<Assum>, invalidated: &BTreeSet<String>) {
+    if invalidated.is_empty() {
+        return;
+    }
+    assums.retain(|a| a.deps.is_disjoint(invalidated));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_obligations_in_expr(
+    caller: &FnDef,
+    e: &Expr,
+    ctx_params: &[(String, &'static str)],
+    env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
+    assums: &[Assum],
+    fn_sigs: &BTreeMap<String, &FnDef>,
+    modeled: &BTreeSet<String>,
+    imp: &mut Imports,
+    call_idx: &mut usize,
+    theorems: &mut Vec<String>,
+    names: &mut Vec<String>,
+) -> Result<(), String> {
+    match e {
+        Expr::Binary { lhs, rhs, .. } => {
+            emit_call_obligations_in_expr(
+                caller, lhs, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+            )?;
+            emit_call_obligations_in_expr(
+                caller, rhs, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+            )?;
+        }
+        Expr::Cast { expr, .. } => {
+            emit_call_obligations_in_expr(
+                caller, expr, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+            )?;
+        }
+        Expr::Call { name, args } => {
+            for a in args {
+                emit_call_obligations_in_expr(
+                    caller, a, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+                )?;
+            }
+            if let Some(callee) = fn_sigs.get(name)
+                && !callee.requires.is_empty()
+            {
+                let mut callee_env = BTreeMap::new();
+                for (p, a) in callee.params.iter().zip(args) {
+                    if !is_modeled_ty(&p.ty) {
+                        return Err(format!(
+                            "fn '{}' requires #{}: parameter '{}' of '{}' has unsupported type {:?}",
+                            caller.name, 0, p.name, callee.name, p.ty
+                        ));
+                    }
+                    let av = translate_val(a, env, fn_sigs, modeled, imp).map_err(|e| {
+                        format!(
+                            "cannot verify call to '{}' from fn '{}' (requires #0): {e}",
+                            callee.name, caller.name
+                        )
+                    })?;
+                    let mut deps = BTreeSet::new();
+                    expr_deps(a, env, &mut deps);
+                    callee_env.insert(p.name.clone(), (av, p.ty.clone(), deps));
+                }
+                let idx = *call_idx;
+                *call_idx += 1;
+                let assum_props: Vec<&str> = assums.iter().map(|a| a.prop.as_str()).collect();
+                for (r, req) in callee.requires.iter().enumerate() {
+                    let goal = translate_prop(req, false, &callee_env, fn_sigs, modeled, imp).map_err(|e| {
+                        format!(
+                            "cannot verify requires #{r} of '{}' called from '{}': {e}",
+                            callee.name, caller.name
+                        )
+                    })?;
+                    let thm = format!("call_{}_{idx}_req_{r}", caller.name);
+                    theorems.push(format_theorem(&thm, ctx_params, &assum_props, &goal));
+                    names.push(thm);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_obligations_in_stmts(
+    caller: &FnDef,
+    stmts: &[Stmt],
+    ctx_params: &[(String, &'static str)],
+    env: &mut BTreeMap<String, (String, Ty, BTreeSet<String>)>,
+    assums: &mut Vec<Assum>,
+    fn_sigs: &BTreeMap<String, &FnDef>,
+    modeled: &BTreeSet<String>,
+    imp: &mut Imports,
+    call_idx: &mut usize,
+    theorems: &mut Vec<String>,
+    names: &mut Vec<String>,
+) -> Result<(), String> {
+    for s in stmts {
+        match s {
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                init,
+            } => {
+                emit_call_obligations_in_expr(
+                    caller, init, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+                )?;
+                let mut shadow = BTreeSet::new();
+                shadow.insert(name.clone());
+                drop_stale_assums(assums, &shadow);
+                if !mutable
+                    && let Ok(val) = translate_val(init, env, fn_sigs, modeled, imp)
+                    && let Ok(val_ty) = ty
+                        .clone()
+                        .map_or_else(|| expr_val_ty(init, env, fn_sigs), Ok)
+                    && is_modeled_ty(&val_ty)
+                {
+                    let mut deps = BTreeSet::new();
+                    expr_deps(init, env, &mut deps);
+                    env.insert(name.clone(), (val, val_ty, deps));
+                } else {
+                    env.remove(name);
+                }
+            }
+            Stmt::Assign { name, val } => {
+                emit_call_obligations_in_expr(
+                    caller, val, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+                )?;
+                let mut inv = BTreeSet::new();
+                inv.insert(name.clone());
+                drop_stale_assums(assums, &inv);
+                env.remove(name);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                emit_call_obligations_in_expr(
+                    caller, cond, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+                )?;
+                let mut cond_deps = BTreeSet::new();
+                expr_deps(cond, env, &mut cond_deps);
+                let mut then_assums = assums.clone();
+                if let Ok(p) = translate_prop(cond, false, env, fn_sigs, modeled, imp) {
+                    then_assums.push(Assum {
+                        prop: p,
+                        deps: cond_deps.clone(),
+                    });
+                }
+                let mut then_env = env.clone();
+                emit_call_obligations_in_stmts(
+                    caller, then_body, ctx_params, &mut then_env, &mut then_assums, fn_sigs, modeled, imp,
+                    call_idx, theorems, names,
+                )?;
+                let mut else_assums = assums.clone();
+                if let Ok(p) = translate_prop(cond, true, env, fn_sigs, modeled, imp) {
+                    else_assums.push(Assum {
+                        prop: p,
+                        deps: cond_deps,
+                    });
+                }
+                let mut else_env = env.clone();
+                emit_call_obligations_in_stmts(
+                    caller, else_body, ctx_params, &mut else_env, &mut else_assums, fn_sigs, modeled, imp,
+                    call_idx, theorems, names,
+                )?;
+                // Drop stale facts and bindings mutated in either branch at join.
+                let mut mutated = BTreeSet::new();
+                collect_assigned(then_body, &mut mutated);
+                collect_assigned(else_body, &mut mutated);
+                drop_stale_assums(assums, &mutated);
+                env.retain(|k, v| then_env.get(k) == Some(v) && else_env.get(k) == Some(v));
+            }
+            Stmt::While { cond, body } => {
+                let mut mutated = BTreeSet::new();
+                collect_assigned(body, &mut mutated);
+                drop_stale_assums(assums, &mutated);
+                for m in &mutated {
+                    env.remove(m);
+                }
+                emit_call_obligations_in_expr(
+                    caller, cond, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+                )?;
+                let mut body_assums = assums.clone();
+                if let Ok(p) = translate_prop(cond, false, env, fn_sigs, modeled, imp) {
+                    let mut deps = BTreeSet::new();
+                    expr_deps(cond, env, &mut deps);
+                    body_assums.push(Assum { prop: p, deps });
+                }
+                let mut body_env = env.clone();
+                emit_call_obligations_in_stmts(
+                    caller, body, ctx_params, &mut body_env, &mut body_assums, fn_sigs, modeled, imp,
+                    call_idx, theorems, names,
+                )?;
+            }
+            Stmt::Return(Some(e)) | Stmt::Expr(e) => {
+                emit_call_obligations_in_expr(
+                    caller, e, ctx_params, env, assums, fn_sigs, modeled, imp, call_idx, theorems, names,
+                )?;
+            }
+            Stmt::Return(None) => {}
+        }
+    }
+    Ok(())
+}
+
 fn format_theorem(
     name: &str,
     params: &[(String, &'static str)],
-    assums: &[String],
+    assums: &[&str],
     goal: &str,
 ) -> String {
     let mut ty_parts = Vec::new();
@@ -606,7 +799,7 @@ fn format_theorem(
         binders.push(p.clone());
     }
     for (i, a) in assums.iter().enumerate() {
-        ty_parts.push(a.clone());
+        ty_parts.push((*a).to_string());
         binders.push(format!("_h{i}"));
     }
     let sig = if ty_parts.is_empty() {
@@ -629,6 +822,8 @@ pub fn emit_contracts_antt(prog: &Program) -> Result<VerifiedContracts, String> 
     let mut defs = Vec::new();
     let mut theorems = Vec::new();
     let mut names = Vec::new();
+    let mut expected_decls = Vec::new();
+    let mut imp = Imports::default();
     let mut next_id = 0usize;
 
     let mut ordered: Vec<&FnDef> = prog.fns.iter().collect();
@@ -642,31 +837,48 @@ pub fn emit_contracts_antt(prog: &Program) -> Result<VerifiedContracts, String> 
                 &mut visiting,
                 &mut modeled,
                 &mut defs,
+                &mut expected_decls,
+                &mut imp,
                 &mut next_id,
             )?;
             let mut env = BTreeMap::new();
             let mut params = Vec::new();
             for p in &f.params {
                 let pv = format!("p_{}", p.name);
-                params.push((pv.clone(), antt_ty(&p.ty)?));
-                env.insert(p.name.clone(), (pv, p.ty.clone()));
+                params.push((pv.clone(), antt_ty(&p.ty, &mut imp)?));
+                env.insert(p.name.clone(), (pv, p.ty.clone(), BTreeSet::new()));
             }
             let mut assums = Vec::new();
-            for req in &f.requires {
-                assums.push(translate_prop(req, false, &env, &fn_sigs, &modeled)?);
+            for (r, req) in f.requires.iter().enumerate() {
+                if f.name == "main" {
+                    // Entry point `main` preconditions must hold unconditionally from empty context.
+                    let goal = translate_prop(req, false, &env, &fn_sigs, &modeled, &mut imp)
+                        .map_err(|e| format!("fn 'main' requires #{r}: {e}"))?;
+                    let thm = format!("entry_main_req_{r}");
+                    theorems.push(format_theorem(&thm, &params, &[], &goal));
+                    names.push(thm.clone());
+                    expected_decls.push(thm);
+                } else {
+                    let prop = translate_prop(req, false, &env, &fn_sigs, &modeled, &mut imp)
+                        .map_err(|e| format!("fn '{}' requires #{r}: {e}", f.name))?;
+                    assums.push(prop);
+                }
             }
+            let assum_refs: Vec<&str> = assums.iter().map(String::as_str).collect();
             let call_args: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
             let res_expr = if call_args.is_empty() {
                 fn_sym(&f.name)
             } else {
                 format!("({} {})", fn_sym(&f.name), call_args.join(" "))
             };
-            env.insert("result".to_string(), (res_expr, f.ret_ty.clone()));
+            env.insert("result".to_string(), (res_expr, f.ret_ty.clone(), BTreeSet::new()));
             for (i, ens) in f.ensures.iter().enumerate() {
-                let goal = translate_prop(ens, false, &env, &fn_sigs, &modeled)?;
+                let goal = translate_prop(ens, false, &env, &fn_sigs, &modeled, &mut imp)
+                    .map_err(|e| format!("fn '{}' ensures #{i}: {e}", f.name))?;
                 let thm = format!("{}_ensures_{i}", fn_sym(&f.name));
-                theorems.push(format_theorem(&thm, &params, &assums, &goal));
-                names.push(thm);
+                theorems.push(format_theorem(&thm, &params, &assum_refs, &goal));
+                names.push(thm.clone());
+                expected_decls.push(thm);
             }
         }
     }
@@ -677,56 +889,487 @@ pub fn emit_contracts_antt(prog: &Program) -> Result<VerifiedContracts, String> 
         for p in &f.params {
             if is_modeled_ty(&p.ty) {
                 let pv = format!("p_{}", p.name);
-                ctx_params.push((pv.clone(), antt_ty(&p.ty)?));
-                env.insert(p.name.clone(), (pv, p.ty.clone()));
+                ctx_params.push((pv.clone(), antt_ty(&p.ty, &mut imp)?));
+                env.insert(p.name.clone(), (pv, p.ty.clone(), BTreeSet::new()));
             }
         }
         let mut assums = Vec::new();
-        for req in &f.requires {
-            if let Ok(p) = translate_prop(req, false, &env, &fn_sigs, &modeled) {
-                assums.push(p);
+        for (r, req) in f.requires.iter().enumerate() {
+            if f.name == "main" {
+                if f.ensures.is_empty() {
+                    let goal = translate_prop(req, false, &env, &fn_sigs, &modeled, &mut imp)
+                        .map_err(|e| format!("fn 'main' requires #{r}: {e}"))?;
+                    let thm = format!("entry_main_req_{r}");
+                    theorems.push(format_theorem(&thm, &ctx_params, &[], &goal));
+                    names.push(thm.clone());
+                    expected_decls.push(thm);
+                }
+            } else {
+                let prop = translate_prop(req, false, &env, &fn_sigs, &modeled, &mut imp)
+                    .map_err(|e| format!("fn '{}' requires #{r}: {e}", f.name))?;
+                let mut deps = BTreeSet::new();
+                expr_deps(req, &env, &mut deps);
+                assums.push(Assum { prop, deps });
             }
         }
         let mut call_idx = 0usize;
+        let mut call_names = Vec::new();
         emit_call_obligations_in_stmts(
             f,
             &f.body,
-            &mut ctx_params,
+            &ctx_params,
             &mut env,
             &mut assums,
             &fn_sigs,
             &modeled,
+            &mut imp,
             &mut call_idx,
             &mut theorems,
-            &mut names,
+            &mut call_names,
         )?;
+        for cn in call_names {
+            names.push(cn.clone());
+            expected_decls.push(cn);
+        }
     }
 
+    let mut body_out = String::new();
+    for d in defs {
+        body_out.push_str(&d);
+        body_out.push('\n');
+    }
+    for t in &theorems {
+        body_out.push_str(t);
+        body_out.push('\n');
+    }
+    let used_imp = Imports::from_emitted(&body_out);
     let mut out = String::new();
     out.push_str("-- Generated by rattle-lite contract verifier (Apache-2.0)\n");
     out.push_str("-- Model: unbounded Prim.Native.Nat (overflow and div-by-zero traps excluded; `as u8` = `% 256`).\n");
-    out.push_str("from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌\n");
-    out.push_str("from native.Bool use leb, ltb, eqb\n");
-    out.push_str("from std.Bool use Bool, cond, false, not, true\n");
-    out.push_str("from std.Logic use ◌≢◌\n");
-    out.push_str("from std.Path use ◌≡◌\n\n");
-    for d in defs {
-        out.push_str(&d);
+    out.push_str(&used_imp.render());
+    if !body_out.is_empty() {
         out.push('\n');
-    }
-    for t in &theorems {
-        out.push_str(t);
-        out.push('\n');
+        out.push_str(&body_out);
     }
 
     Ok(VerifiedContracts {
         module_source: out,
         obligations: names.len(),
         theorems: names,
+        expected_decls,
     })
 }
 
-fn find_antt_and_rattle() -> Result<(PathBuf, PathBuf), String> {
+// --- Strict zero-dependency JSON parser for `antt report --no-cache <file>` ---
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Json {
+    Null,
+    Bool(bool),
+    Num(u64),
+    NegNum,
+    Float,
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(BTreeMap<String, Json>),
+}
+
+pub(crate) fn parse_json(input: &str) -> Result<Json, String> {
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+                self.i += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn expect(&mut self, ch: u8) -> Result<(), String> {
+            match self.peek() {
+                Some(c) if c == ch => {
+                    self.i += 1;
+                    Ok(())
+                }
+                other => Err(format!("expected '{}' at {}, found {other:?}", ch as char, self.i)),
+            }
+        }
+        fn parse_str(&mut self) -> Result<String, String> {
+            self.expect(b'"')?;
+            let mut s = String::new();
+            while let Some(c) = self.peek() {
+                self.i += 1;
+                match c {
+                    b'"' => return Ok(s),
+                    b'\\' => match self.peek() {
+                        Some(esc) => {
+                            self.i += 1;
+                            match esc {
+                                b'"' => s.push('"'),
+                                b'\\' => s.push('\\'),
+                                b'/' => s.push('/'),
+                                b'b' => s.push('\u{0008}'),
+                                b'f' => s.push('\u{000C}'),
+                                b'n' => s.push('\n'),
+                                b'r' => s.push('\r'),
+                                b't' => s.push('\t'),
+                                b'u' => {
+                                    let hex = self.b.get(self.i..self.i + 4)
+                                        .ok_or("truncated unicode escape")?;
+                                    let hs = std::str::from_utf8(hex).map_err(|_| "bad unicode escape")?;
+                                    let code = u32::from_str_radix(hs, 16)
+                                        .map_err(|_| "invalid hex unicode escape")?;
+                                    self.i += 4;
+                                    if (0xD800..=0xDBFF).contains(&code) {
+                                        if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
+                                            return Err("unpaired high surrogate".to_string());
+                                        }
+                                        self.i += 2;
+                                        let low_hex = self.b.get(self.i..self.i + 4)
+                                            .ok_or("truncated low surrogate")?;
+                                        let ls = std::str::from_utf8(low_hex).map_err(|_| "bad low surrogate")?;
+                                        let low = u32::from_str_radix(ls, 16)
+                                            .map_err(|_| "invalid low surrogate")?;
+                                        if !(0xDC00..=0xDFFF).contains(&low) {
+                                            return Err("invalid low surrogate range".to_string());
+                                        }
+                                        self.i += 4;
+                                        let full = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                        s.push(char::from_u32(full).ok_or("invalid scalar")?);
+                                    } else {
+                                        s.push(char::from_u32(code).ok_or("invalid unicode scalar")?);
+                                    }
+                                }
+                                other => return Err(format!("invalid escape '\\{}'", other as char)),
+                            }
+                        }
+                        None => return Err("truncated escape".to_string()),
+                    },
+                    c if c < 0x20 => return Err("unescaped control char in string".to_string()),
+                    _ => {
+                        self.i -= 1;
+                        let rest = std::str::from_utf8(&self.b[self.i..])
+                            .map_err(|_| "invalid utf-8 in json string")?;
+                        let ch = rest.chars().next().ok_or("unterminated string")?;
+                        s.push(ch);
+                        self.i += ch.len_utf8();
+                    }
+                }
+            }
+            Err("unterminated json string".to_string())
+        }
+        fn parse_num(&mut self) -> Result<Json, String> {
+            let start = self.i;
+            let mut neg = false;
+            if self.peek() == Some(b'-') {
+                neg = true;
+                self.i += 1;
+            }
+            let dstart = self.i;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+            if self.i == dstart {
+                return Err(format!("invalid number at {start}"));
+            }
+            let mut is_float = false;
+            if self.peek() == Some(b'.') {
+                is_float = true;
+                self.i += 1;
+                let fstart = self.i;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+                if self.i == fstart {
+                    return Err("invalid fraction".to_string());
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                is_float = true;
+                self.i += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                let estart = self.i;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+                if self.i == estart {
+                    return Err("invalid exponent".to_string());
+                }
+            }
+            if is_float {
+                return Ok(Json::Float);
+            }
+            if neg {
+                return Ok(Json::NegNum);
+            }
+            let raw = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad number")?;
+            let v = raw.parse::<u64>().map_err(|_| format!("integer out of u64 range: {raw}"))?;
+            Ok(Json::Num(v))
+        }
+        fn parse_val(&mut self, depth: usize) -> Result<Json, String> {
+            if depth > 64 {
+                return Err("json nesting too deep".to_string());
+            }
+            self.ws();
+            match self.peek() {
+                Some(b'"') => self.parse_str().map(Json::Str),
+                Some(b'{') => {
+                    self.i += 1;
+                    self.ws();
+                    let mut map = BTreeMap::new();
+                    if self.peek() == Some(b'}') {
+                        self.i += 1;
+                        return Ok(Json::Obj(map));
+                    }
+                    loop {
+                        self.ws();
+                        let key = self.parse_str()?;
+                        self.ws();
+                        self.expect(b':')?;
+                        let val = self.parse_val(depth + 1)?;
+                        if map.insert(key.clone(), val).is_some() {
+                            return Err(format!("duplicate json key '{key}'"));
+                        }
+                        self.ws();
+                        match self.peek() {
+                            Some(b',') => self.i += 1,
+                            Some(b'}') => {
+                                self.i += 1;
+                                return Ok(Json::Obj(map));
+                            }
+                            other => return Err(format!("expected ',' or '}}' at {}, found {other:?}", self.i)),
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.i += 1;
+                    self.ws();
+                    let mut arr = Vec::new();
+                    if self.peek() == Some(b']') {
+                        self.i += 1;
+                        return Ok(Json::Arr(arr));
+                    }
+                    loop {
+                        arr.push(self.parse_val(depth + 1)?);
+                        self.ws();
+                        match self.peek() {
+                            Some(b',') => self.i += 1,
+                            Some(b']') => {
+                                self.i += 1;
+                                return Ok(Json::Arr(arr));
+                            }
+                            other => return Err(format!("expected ',' or ']' at {}, found {other:?}", self.i)),
+                        }
+                    }
+                }
+                Some(b't') => {
+                    if self.b.get(self.i..self.i + 4) == Some(b"true") {
+                        self.i += 4;
+                        Ok(Json::Bool(true))
+                    } else {
+                        Err("invalid literal".to_string())
+                    }
+                }
+                Some(b'f') => {
+                    if self.b.get(self.i..self.i + 5) == Some(b"false") {
+                        self.i += 5;
+                        Ok(Json::Bool(false))
+                    } else {
+                        Err("invalid literal".to_string())
+                    }
+                }
+                Some(b'n') => {
+                    if self.b.get(self.i..self.i + 4) == Some(b"null") {
+                        self.i += 4;
+                        Ok(Json::Null)
+                    } else {
+                        Err("invalid literal".to_string())
+                    }
+                }
+                Some(b'-' | b'0'..=b'9') => self.parse_num(),
+                other => Err(format!("unexpected json byte {other:?} at {}", self.i)),
+            }
+        }
+    }
+    let mut p = Parser {
+        b: input.as_bytes(),
+        i: 0,
+    };
+    let val = p.parse_val(0)?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err(format!("trailing bytes in json at {}", p.i));
+    }
+    Ok(val)
+}
+
+fn get_obj<'a>(map: &'a BTreeMap<String, Json>, key: &str) -> Result<&'a BTreeMap<String, Json>, String> {
+    match map.get(key) {
+        Some(Json::Obj(o)) => Ok(o),
+        _ => Err(format!("report missing object field '{key}'")),
+    }
+}
+
+fn get_arr<'a>(map: &'a BTreeMap<String, Json>, key: &str) -> Result<&'a [Json], String> {
+    match map.get(key) {
+        Some(Json::Arr(a)) => Ok(a),
+        _ => Err(format!("report missing array field '{key}'")),
+    }
+}
+
+fn get_str<'a>(map: &'a BTreeMap<String, Json>, key: &str) -> Result<&'a str, String> {
+    match map.get(key) {
+        Some(Json::Str(s)) => Ok(s),
+        _ => Err(format!("report missing string field '{key}'")),
+    }
+}
+
+fn get_bool(map: &BTreeMap<String, Json>, key: &str) -> Result<bool, String> {
+    match map.get(key) {
+        Some(Json::Bool(b)) => Ok(*b),
+        _ => Err(format!("report missing bool field '{key}'")),
+    }
+}
+
+fn get_u64(map: &BTreeMap<String, Json>, key: &str) -> Result<u64, String> {
+    match map.get(key) {
+        Some(Json::Num(n)) => Ok(*n),
+        _ => Err(format!("report missing u64 field '{key}'")),
+    }
+}
+
+/// Strictly validates a single-file `antt report --no-cache` JSON document against exact expectations.
+pub(crate) fn validate_single_report(
+    exit_ok: bool,
+    stdout: &str,
+    stderr: &str,
+    expected_module: &str,
+    expected_decls: Option<&[String]>,
+) -> Result<(), String> {
+    let parsed = parse_json(stdout).map_err(|e| {
+        let mut msg = format!("malformed AnTT report JSON: {e}");
+        if !stderr.trim().is_empty() {
+            msg.push_str(&format!("\nstderr: {}", stderr.trim()));
+        }
+        msg
+    })?;
+    let Json::Obj(root) = parsed else {
+        return Err("AnTT report root must be a JSON object".to_string());
+    };
+    let verdict = get_str(&root, "verdict")?;
+    let module = get_str(&root, "module")?;
+    let elaborated = get_bool(&root, "elaborated_this_run")?;
+    let reused = get_u64(&root, "reused_declarations")?;
+    let holes = get_obj(&root, "holes")?;
+    let hole_decls = get_u64(holes, "declarations")?;
+    let hole_goals = get_u64(holes, "goals")?;
+    if !matches!(root.get("stopped"), Some(Json::Null)) {
+        return Err("AnTT report indicates stopped != null".to_string());
+    }
+    if !get_arr(&root, "caught")?.is_empty() {
+        return Err("AnTT report indicates non-empty caught list".to_string());
+    }
+    let trust = get_obj(&root, "trust")?;
+    let assumed = get_arr(trust, "assumed")?;
+    let on_trust = get_arr(trust, "on_trust")?;
+    let on_trust_elsewhere = get_u64(trust, "on_trust_elsewhere")?;
+    let decls = get_arr(&root, "declarations")?;
+
+    if !exit_ok || verdict != "accepted" {
+        let mut details = Vec::new();
+        for d in decls {
+            if let Json::Obj(dm) = d
+                && let Ok(name) = get_str(dm, "name")
+                && let Ok(errs) = get_arr(dm, "errors")
+            {
+                for err in errs {
+                    if let Json::Obj(em) = err
+                        && let Ok(msg) = get_str(em, "message")
+                    {
+                        details.push(format!("{name}: {msg}"));
+                    }
+                }
+            }
+        }
+        let mut out = format!("contract verification failed (verdict={verdict}, exit_ok={exit_ok})");
+        if !details.is_empty() {
+            out.push('\n');
+            out.push_str(&details.join("\n"));
+        }
+        if !stderr.trim().is_empty() {
+            out.push_str(&format!("\nstderr: {}", stderr.trim()));
+        }
+        return Err(out);
+    }
+    if module != expected_module {
+        return Err(format!("report module mismatch: expected '{expected_module}', got '{module}'"));
+    }
+    if !elaborated {
+        return Err("report indicates elaborated_this_run == false".to_string());
+    }
+    if reused != 0 {
+        return Err(format!("report indicates reused_declarations == {reused}"));
+    }
+    if hole_decls != 0 || hole_goals != 0 {
+        return Err(format!("report contains holes: declarations={hole_decls}, goals={hole_goals}"));
+    }
+    if !assumed.is_empty() || !on_trust.is_empty() || on_trust_elsewhere != 0 {
+        return Err("report contains unexpected trust assumptions (assumed/on_trust)".to_string());
+    }
+
+    let mut seen_decls = BTreeSet::new();
+    for d in decls {
+        let Json::Obj(dm) = d else {
+            return Err("declaration entry must be a JSON object".to_string());
+        };
+        let name = get_str(dm, "name")?;
+        if !seen_decls.insert(name.to_string()) {
+            return Err(format!("duplicate declaration '{name}' in report"));
+        }
+        if get_str(dm, "status")? != "admitted" {
+            return Err(format!("declaration '{name}' is not admitted"));
+        }
+        if get_bool(dm, "assumed")? {
+            return Err(format!("declaration '{name}' is assumed"));
+        }
+        if get_bool(dm, "reused")? {
+            return Err(format!("declaration '{name}' was reused"));
+        }
+        if !get_bool(dm, "kernel_checked")? {
+            return Err(format!("declaration '{name}' was not kernel_checked"));
+        }
+        if !get_arr(dm, "errors")?.is_empty() {
+            return Err(format!("declaration '{name}' has errors"));
+        }
+        if !get_arr(dm, "goals")?.is_empty() {
+            return Err(format!("declaration '{name}' has open goals"));
+        }
+        if !get_arr(dm, "depends_on_holes")?.is_empty() {
+            return Err(format!("declaration '{name}' depends on holes"));
+        }
+        if !get_arr(dm, "depends_on_unadmitted")?.is_empty() {
+            return Err(format!("declaration '{name}' depends on unadmitted items"));
+        }
+    }
+    if let Some(expected) = expected_decls {
+        let exp_set: BTreeSet<String> = expected.iter().cloned().collect();
+        if seen_decls != exp_set {
+            return Err(format!(
+                "report declaration set mismatch: expected {exp_set:?}, got {seen_decls:?}"
+            ));
+        }
+    } else if seen_decls.is_empty() {
+        return Err("report contains zero declarations".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn find_antt_and_rattle() -> Result<(PathBuf, PathBuf), String> {
     let antt = if let Some(val) = std::env::var_os("ANTT_BIN") {
         let p = PathBuf::from(val);
         if !p.is_file() {
@@ -735,7 +1378,6 @@ fn find_antt_and_rattle() -> Result<(PathBuf, PathBuf), String> {
         p
     } else {
         let exe_candidate = std::env::current_exe().ok().and_then(|exe| {
-            // <workspace>/rattle-lite/crates/rmac/target/release/rmac -> <workspace>/rattle/antt/target/release/antt
             let mut p = exe;
             for _ in 0..6 {
                 p = p.parent()?.to_path_buf();
@@ -752,7 +1394,6 @@ fn find_antt_and_rattle() -> Result<(PathBuf, PathBuf), String> {
             .ok_or("contract verification requires ANTT_BIN or sibling ../rattle/antt/target/release/antt")?
     };
     let antt = fs::canonicalize(&antt).map_err(|e| format!("failed resolving antt path: {e}"))?;
-    // <rattle>/antt/target/release/antt -> <rattle>
     let rattle = antt
         .parent()
         .and_then(Path::parent)
@@ -769,14 +1410,14 @@ fn find_antt_and_rattle() -> Result<(PathBuf, PathBuf), String> {
     Ok((antt, rattle))
 }
 
-/// Emit and kernel-check all `.rt` contracts via AnTT. Returns `Ok(None)` if the program has no contracts.
-pub fn verify_contracts(prog: &Program) -> Result<Option<VerifiedContracts>, String> {
+/// Emit and strictly kernel-check all `.rt` contracts via a single `antt report --no-cache` run.
+pub fn verify_contracts(prog: &Program) -> Result<ContractOutcome, String> {
     if !has_any_contract(prog) {
-        return Ok(None);
+        return Ok(ContractOutcome::NoClauses);
     }
     let emitted = emit_contracts_antt(prog)?;
     if emitted.obligations == 0 {
-        return Ok(Some(emitted));
+        return Ok(ContractOutcome::ZeroObligations);
     }
     let (antt, rattle) = find_antt_and_rattle()?;
     let tmp = std::env::temp_dir().join(format!(
@@ -806,25 +1447,20 @@ pub fn verify_contracts(prog: &Program) -> Result<Option<VerifiedContracts>, Str
     fs::write(&file, &emitted.module_source).map_err(|e| e.to_string())?;
 
     let output = Command::new(&antt)
-        .args(["check", "--no-cache", "-j", "1"])
+        .args(["report", "--no-cache"])
         .arg(&file)
         .output()
         .map_err(|e| format!("failed invoking {}: {e}", antt.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}\n{stderr}");
-    if !output.status.success() || !combined.contains("0 rejected, 0 with holes") {
-        let mut msg = String::from("contract verification failed (AnTT rejected):\n");
-        if !stdout.trim().is_empty() {
-            msg.push_str(stdout.trim());
-            msg.push('\n');
-        }
-        if !stderr.trim().is_empty() {
-            msg.push_str(stderr.trim());
-        }
-        return Err(msg);
-    }
-    Ok(Some(emitted))
+    validate_single_report(
+        output.status.success(),
+        &stdout,
+        &stderr,
+        "RtContracts.Contracts",
+        Some(&emitted.expected_decls),
+    )?;
+    Ok(ContractOutcome::Checked(emitted))
 }
 
 #[cfg(test)]
@@ -847,8 +1483,10 @@ fn main() -> u8 {
 }
 "#;
         let prog = parse_program(src).unwrap();
-        let res = verify_contracts(&prog).unwrap().unwrap();
-        assert_eq!(res.obligations, 2);
+        match verify_contracts(&prog).unwrap() {
+            ContractOutcome::Checked(res) => assert_eq!(res.obligations, 2),
+            other => panic!("expected Checked, got {other:?}"),
+        }
     }
 
     #[test]
@@ -913,5 +1551,136 @@ fn main() -> u8 {
                 && (err.contains("loop invariant") || err.contains("mutable variable")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn rejects_false_main_precondition() {
+        let src = r#"
+fn main() -> u8
+    requires { 1 > 2 }
+{
+    return 0;
+}
+"#;
+        let prog = parse_program(src).unwrap();
+        let err = verify_contracts(&prog).err().expect("main with false requires must fail");
+        assert!(err.contains("entry_main_req_0"), "{err}");
+    }
+
+    #[test]
+    fn rejects_invalid_nested_call_precondition() {
+        let src = r#"
+fn id(x: u64) -> u64 { return x; }
+fn need_small(n: u64) -> u64 requires { n <= 5 } { return n; }
+fn main() -> u8 {
+    let y: u64 = need_small(id(10));
+    return y as u8;
+}
+"#;
+        let prog = parse_program(src).unwrap();
+        let err = verify_contracts(&prog).err().expect("invalid nested call must fail");
+        assert!(err.contains("need_small") && err.contains("#0"), "{err}");
+    }
+
+    #[test]
+    fn uncalled_requires_helper_reports_zero_obligations() {
+        let src = r#"
+fn unused_req(n: u64) -> u64 requires { n <= 5 } { return n; }
+fn main() -> u8 { return 0; }
+"#;
+        let prog = parse_program(src).unwrap();
+        match verify_contracts(&prog).unwrap() {
+            ContractOutcome::ZeroObligations => {}
+            other => panic!("expected ZeroObligations, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drops_stale_facts_after_assignment_and_branch_join() {
+        let src = r#"
+fn need_small(n: u64) -> u64 requires { n <= 5 } { return n; }
+fn f(flag: bool) -> u64 {
+    let mut x: u64 = 1;
+    if flag {
+        x = 99;
+    } else {
+        x = 2;
+    }
+    return need_small(x);
+}
+fn main() -> u8 { return f(true) as u8; }
+"#;
+        let prog = parse_program(src).unwrap();
+        let err = verify_contracts(&prog).err().expect("stale x after branch join must fail");
+        assert!(err.contains("need_small"), "{err}");
+    }
+
+    #[test]
+    fn emits_no_unused_imports_across_minimal_modules() {
+        let cases = [
+            "fn eq() -> u64 ensures { result == 7 } { return 7; } fn main() -> u8 { return eq() as u8; }",
+            "fn br(b: bool) -> u64 ensures { result <= 2 } { if b { return 1; } else { return 2; } } fn main() -> u8 { return br(true) as u8; }",
+            "fn sb(a: u64, b: u64) -> u64 requires { b <= a } ensures { result <= a } { return a - b; } fn main() -> u8 { return sb(5, 2) as u8; }",
+        ];
+        for src in cases {
+            let prog = parse_program(src).unwrap();
+            let emitted = emit_contracts_antt(&prog).unwrap();
+            let (antt, rattle) = find_antt_and_rattle().unwrap();
+            let tmp = std::env::temp_dir().join(format!(
+                "rmac-imp-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let proj = tmp.join("proj");
+            let specs = proj.join("specs");
+            fs::create_dir_all(&specs).unwrap();
+            let _g = ScratchDir(tmp.clone());
+            std::os::unix::fs::symlink(&rattle, tmp.join("rattle")).unwrap();
+            fs::write(proj.join("antt-project.json"), "{\n  \"name\": \"RtContracts\",\n  \"src\": \"specs\",\n  \"mounts\": { \"native\": \"../rattle/antt/lib/native\", \"std\": \"../rattle/antt/lib\" },\n  \"native-extensions\": [\"nat\"]\n}\n").unwrap();
+            fs::write(specs.join("Lib.antt"), "pub mod Contracts\n").unwrap();
+            let f = specs.join("Contracts.antt");
+            fs::write(&f, &emitted.module_source).unwrap();
+            let out = Command::new(&antt).args(["report", "--no-cache"]).arg(&f).output().unwrap();
+            let json = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+            let Json::Obj(m) = json else { panic!("expected obj") };
+            assert_eq!(get_arr(&m, "unused_use").unwrap().len(), 0, "unused_use in:\n{}", emitted.module_source);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+
+    #[test]
+    fn strict_report_parser_rejects_bad_reports() {
+        let good = r#"{
+            "verdict": "accepted",
+            "module": "RtContracts.Contracts",
+            "elaborated_this_run": true,
+            "reused_declarations": 0,
+            "holes": { "declarations": 0, "goals": 0 },
+            "stopped": null,
+            "caught": [],
+            "trust": { "assumed": [], "on_trust": [], "on_trust_elsewhere": 0 },
+            "declarations": [{
+                "name": "t0", "status": "admitted", "assumed": false, "reused": false,
+                "kernel_checked": true, "errors": [], "goals": [],
+                "depends_on_holes": [], "depends_on_unadmitted": []
+            }]
+        }"#;
+        assert!(validate_single_report(true, good, "", "RtContracts.Contracts", Some(&["t0".into()])).is_ok());
+        // Misleading stderr must not rescue bad exit or missing JSON.
+        assert!(validate_single_report(false, good, "0 rejected, 0 with holes", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        assert!(validate_single_report(true, "10 rejected, 0 with holes", "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        // Truncated JSON, trailing garbage, duplicate key.
+        assert!(validate_single_report(true, &good[..20], "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        assert!(validate_single_report(true, &format!("{good} true"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        assert!(validate_single_report(true, r#"{"verdict":"accepted","verdict":"accepted"}"#, "", "RtContracts.Contracts", None).is_err());
+        // Missing expected declaration.
+        assert!(validate_single_report(true, good, "", "RtContracts.Contracts", Some(&["t0".into(), "t1".into()])).is_err());
+        // Non-zero holes / assumed / reused.
+        assert!(validate_single_report(true, &good.replace("\"declarations\": 0", "\"declarations\": 1"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        assert!(validate_single_report(true, &good.replace("\"assumed\": []", "\"assumed\": [\"ax\"]"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+        assert!(validate_single_report(true, &good.replace("\"reused_declarations\": 0", "\"reused_declarations\": 1"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
     }
 }
