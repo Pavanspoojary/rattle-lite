@@ -126,6 +126,52 @@ impl Imports {
     }
 }
 
+const U64_MOD_STR: &str = "18446744073709551616";
+const U8_MOD_STR: &str = "256";
+
+fn range_bound(var: &str, ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::U64 => Some(format!("({var} < {U64_MOD_STR})")),
+        Ty::U8 => Some(format!("({var} < {U8_MOD_STR})")),
+        _ => None,
+    }
+}
+
+fn fixed_width_helpers(body: &str) -> (Vec<String>, Vec<String>) {
+    let mut defs = Vec::new();
+    let mut names = Vec::new();
+    let need_u64 = body.contains("u64_add") || body.contains("u64_sub") || body.contains("u64_mul");
+    if need_u64 {
+        defs.push(format!("abbrev pub U64_MOD : ℕ\nU64_MOD = {U64_MOD_STR}\n"));
+        names.push("U64_MOD".to_string());
+    }
+    if body.contains("u64_add") {
+        defs.push("abbrev pub u64_add : ℕ → ℕ → ℕ\nu64_add a b = (a + b) % U64_MOD\n".to_string());
+        names.push("u64_add".to_string());
+    }
+    if body.contains("u64_sub") {
+        defs.push("abbrev pub u64_sub : ℕ → ℕ → ℕ\nu64_sub a b = (a + (U64_MOD - (b % U64_MOD))) % U64_MOD\n".to_string());
+        names.push("u64_sub".to_string());
+    }
+    if body.contains("u64_mul") {
+        defs.push("abbrev pub u64_mul : ℕ → ℕ → ℕ\nu64_mul a b = (a * b) % U64_MOD\n".to_string());
+        names.push("u64_mul".to_string());
+    }
+    if body.contains("u8_add") {
+        defs.push("abbrev pub u8_add : ℕ → ℕ → ℕ\nu8_add a b = (a + b) % 256\n".to_string());
+        names.push("u8_add".to_string());
+    }
+    if body.contains("u8_sub") {
+        defs.push("abbrev pub u8_sub : ℕ → ℕ → ℕ\nu8_sub a b = (a + (256 - (b % 256))) % 256\n".to_string());
+        names.push("u8_sub".to_string());
+    }
+    if body.contains("u8_mul") {
+        defs.push("abbrev pub u8_mul : ℕ → ℕ → ℕ\nu8_mul a b = (a * b) % 256\n".to_string());
+        names.push("u8_mul".to_string());
+    }
+    (defs, names)
+}
+
 struct ScratchDir(PathBuf);
 
 impl Drop for ScratchDir {
@@ -201,10 +247,14 @@ fn expr_val_ty(
             let rt = expr_val_ty(rhs, env, fn_sigs)?;
             match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                    if matches!(lt, Ty::U8 | Ty::U64) && matches!(rt, Ty::U8 | Ty::U64) {
+                    if lt == Ty::U64 && rt == Ty::U64 {
                         Ok(Ty::U64)
+                    } else if lt == Ty::U8 && rt == Ty::U8 {
+                        Ok(Ty::U8)
                     } else {
-                        Err(format!("arithmetic {op:?} requires unsigned int operands in contract"))
+                        Err(format!(
+                            "mixed-width or unsupported arithmetic {op:?} on {lt:?} and {rt:?} in contract"
+                        ))
                     }
                 }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -279,13 +329,39 @@ fn translate_val(
             .map(|(v, _, _)| v.clone())
             .ok_or_else(|| format!("variable '{name}' is unavailable in pure contract context")),
         Expr::Binary { op, lhs, rhs } => {
+            let lt = expr_val_ty(lhs, env, fn_sigs)?;
+            let rt = expr_val_ty(rhs, env, fn_sigs)?;
             let l = translate_val(lhs, env, fn_sigs, modeled_fns, imp)?;
             let r = translate_val(rhs, env, fn_sigs, modeled_fns, imp)?;
-            if let (Some(name), Some(sym)) = (antt_binop(*op), binop_sym(*op)) {
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                let width = match (&lt, &rt) {
+                    (Ty::U64, Ty::U64) => "u64",
+                    (Ty::U8, Ty::U8) => "u8",
+                    _ => {
+                        return Err(format!(
+                            "mixed-width arithmetic {op:?} on {lt:?} and {rt:?} is unsupported in contract"
+                        ));
+                    }
+                };
+                let helper = match op {
+                    BinOp::Add => format!("{width}_add"),
+                    BinOp::Sub => format!("{width}_sub"),
+                    BinOp::Mul => format!("{width}_mul"),
+                    _ => unreachable!(),
+                };
+                return Ok(format!("({helper} {l} {r})"));
+            }
+            if matches!(op, BinOp::Div | BinOp::Rem) {
+                if !((lt == Ty::U64 && rt == Ty::U64) || (lt == Ty::U8 && rt == Ty::U8)) {
+                    return Err(format!(
+                        "mixed-width {op:?} on {lt:?} and {rt:?} is unsupported in contract"
+                    ));
+                }
+                // Nonzero divisor obligation is enforced separately; reject unguarded div/rem literals.
+                let (name, sym) = (antt_binop(*op).unwrap(), binop_sym(*op).unwrap());
                 imp.nat(name);
                 return Ok(format!("({l} {sym} {r})"));
             }
-            let lt = expr_val_ty(lhs, env, fn_sigs)?;
             match (op, lt) {
                 (BinOp::Lt, _) => Ok(format!("({} {l} {r})", imp.nb("ltb"))),
                 (BinOp::Le, _) => Ok(format!("({} {l} {r})", imp.nb("leb"))),
@@ -356,8 +432,9 @@ fn translate_prop(
                     return Ok(format!("({eq} {{A = {ty}}} {l} {r})"));
                 }
                 (BinOp::Ne, false) | (BinOp::Eq, true) => {
-                    imp.sl("◌≢◌");
-                    "≢"
+                    let neq = imp.sl("◌≢◌");
+                    let ty = antt_ty(&lt, imp)?;
+                    return Ok(format!("({neq} {{A = {ty}}} {l} {r})"));
                 }
                 (BinOp::Lt, false) | (BinOp::Ge, true) => {
                     imp.nat("◌<◌");
@@ -432,7 +509,7 @@ fn ensure_modeled(
     }
     sig_parts.push(antt_ty(&f.ret_ty, imp)?);
 
-    let body = translate_pure_block(&f.body, &env, fn_sigs, modeled, imp, next_id)
+    let body = translate_pure_block(&f.body, &f.ret_ty, &env, fn_sigs, modeled, imp, next_id)
         .map_err(|e| format!("cannot verify ensures on fn '{name}': {e}"))?;
 
     let sym = fn_sym(name);
@@ -451,8 +528,18 @@ fn ensure_modeled(
     Ok(())
 }
 
+fn narrow_u8_if_needed(val: String, target: &Ty, src: &Ty, imp: &mut Imports) -> String {
+    if *target == Ty::U8 && *src != Ty::U8 {
+        imp.nat("◌%◌");
+        format!("({val} % 256)")
+    } else {
+        val
+    }
+}
+
 fn translate_pure_block(
     stmts: &[Stmt],
+    ret_ty: &Ty,
     env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
     fn_sigs: &BTreeMap<String, &FnDef>,
     modeled: &BTreeSet<String>,
@@ -469,6 +556,7 @@ fn translate_pure_block(
             ty,
             init,
         } => {
+            let src_ty = expr_val_ty(init, env, fn_sigs)?;
             let init_ty = match ty {
                 Some(t) => {
                     if !is_modeled_ty(t) {
@@ -476,18 +564,31 @@ fn translate_pure_block(
                     }
                     t.clone()
                 }
-                None => expr_val_ty(init, env, fn_sigs)?,
+                None => src_ty.clone(),
             };
-            let iv = translate_val(init, env, fn_sigs, modeled, imp)?;
+            let iv = narrow_u8_if_needed(
+                translate_val(init, env, fn_sigs, modeled, imp)?,
+                &init_ty,
+                &src_ty,
+                imp,
+            );
             let id = *next_id;
             *next_id += 1;
             let antt_name = format!("v_{id}_{name}");
             let mut next_env = env.clone();
             next_env.insert(name.clone(), (antt_name.clone(), init_ty, BTreeSet::new()));
-            let tail = translate_pure_block(rest, &next_env, fn_sigs, modeled, imp, next_id)?;
+            let tail = translate_pure_block(rest, ret_ty, &next_env, fn_sigs, modeled, imp, next_id)?;
             Ok(format!("let {antt_name} = {iv} in {tail}"))
         }
-        Stmt::Return(Some(e)) => translate_val(e, env, fn_sigs, modeled, imp),
+        Stmt::Return(Some(e)) => {
+            let src_ty = expr_val_ty(e, env, fn_sigs)?;
+            Ok(narrow_u8_if_needed(
+                translate_val(e, env, fn_sigs, modeled, imp)?,
+                ret_ty,
+                &src_ty,
+                imp,
+            ))
+        }
         Stmt::If {
             cond,
             then_body,
@@ -496,8 +597,8 @@ fn translate_pure_block(
             let c = translate_val(cond, env, fn_sigs, modeled, imp)?;
             let t_stmts: Vec<Stmt> = then_body.iter().chain(rest).cloned().collect();
             let e_stmts: Vec<Stmt> = else_body.iter().chain(rest).cloned().collect();
-            let t = translate_pure_block(&t_stmts, env, fn_sigs, modeled, imp, next_id)?;
-            let e = translate_pure_block(&e_stmts, env, fn_sigs, modeled, imp, next_id)?;
+            let t = translate_pure_block(&t_stmts, ret_ty, env, fn_sigs, modeled, imp, next_id)?;
+            let e = translate_pure_block(&e_stmts, ret_ty, env, fn_sigs, modeled, imp, next_id)?;
             imp.sb("cond");
             Ok(format!("(cond {c} ({t}) ({e}))"))
         }
@@ -550,6 +651,151 @@ fn collect_calls_in_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             Stmt::Return(None) => {}
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_div_nonzero_in_expr(
+    f: &FnDef,
+    e: &Expr,
+    params: &[(String, &'static str)],
+    env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
+    assums: &[&str],
+    fn_sigs: &BTreeMap<String, &FnDef>,
+    modeled: &BTreeSet<String>,
+    imp: &mut Imports,
+    div_idx: &mut usize,
+    theorems: &mut Vec<String>,
+    names: &mut Vec<String>,
+    expected_decls: &mut Vec<String>,
+) -> Result<(), String> {
+    match e {
+        Expr::Binary { op, lhs, rhs } => {
+            emit_div_nonzero_in_expr(
+                f, lhs, params, env, assums, fn_sigs, modeled, imp, div_idx, theorems, names,
+                expected_decls,
+            )?;
+            emit_div_nonzero_in_expr(
+                f, rhs, params, env, assums, fn_sigs, modeled, imp, div_idx, theorems, names,
+                expected_decls,
+            )?;
+            if matches!(op, BinOp::Div | BinOp::Rem) {
+                let r = translate_val(rhs, env, fn_sigs, modeled, imp)?;
+                let idx = *div_idx;
+                *div_idx += 1;
+                let neq = imp.sl("◌≢◌");
+                let nat_ty = imp.nat("ℕ");
+                let thm = format!("{}_div_nonzero_{idx}", fn_sym(&f.name));
+                theorems.push(format_theorem(
+                    &thm,
+                    params,
+                    assums,
+                    &format!("({neq} {{A = {nat_ty}}} {r} 0)"),
+                ));
+                names.push(thm.clone());
+                expected_decls.push(thm);
+            }
+        }
+        Expr::Cast { expr, .. } => {
+            emit_div_nonzero_in_expr(
+                f, expr, params, env, assums, fn_sigs, modeled, imp, div_idx, theorems, names,
+                expected_decls,
+            )?;
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                emit_div_nonzero_in_expr(
+                    f, a, params, env, assums, fn_sigs, modeled, imp, div_idx, theorems, names,
+                    expected_decls,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_div_nonzero_in_stmts(
+    f: &FnDef,
+    stmts: &[Stmt],
+    params: &[(String, &'static str)],
+    env: &BTreeMap<String, (String, Ty, BTreeSet<String>)>,
+    assums: &[&str],
+    fn_sigs: &BTreeMap<String, &FnDef>,
+    modeled: &BTreeSet<String>,
+    imp: &mut Imports,
+    div_idx: &mut usize,
+    theorems: &mut Vec<String>,
+    names: &mut Vec<String>,
+    expected_decls: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut local_env = env.clone();
+    let local_assums: Vec<String> = assums.iter().map(|s| (*s).to_string()).collect();
+    for s in stmts {
+        match s {
+            Stmt::Let {
+                name,
+                mutable: false,
+                ty,
+                init,
+            } => {
+                let refs: Vec<&str> = local_assums.iter().map(String::as_str).collect();
+                emit_div_nonzero_in_expr(
+                    f, init, params, &local_env, &refs, fn_sigs, modeled, imp, div_idx, theorems,
+                    names, expected_decls,
+                )?;
+                let src_ty = expr_val_ty(init, &local_env, fn_sigs)?;
+                let val_ty = ty.clone().unwrap_or_else(|| src_ty.clone());
+                let val = narrow_u8_if_needed(
+                    translate_val(init, &local_env, fn_sigs, modeled, imp)?,
+                    &val_ty,
+                    &src_ty,
+                    imp,
+                );
+                let mut deps = BTreeSet::new();
+                expr_deps(init, &local_env, &mut deps);
+                local_env.insert(name.clone(), (val, val_ty, deps));
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let refs: Vec<&str> = local_assums.iter().map(String::as_str).collect();
+                emit_div_nonzero_in_expr(
+                    f, cond, params, &local_env, &refs, fn_sigs, modeled, imp, div_idx, theorems,
+                    names, expected_decls,
+                )?;
+                let mut then_assums = local_assums.clone();
+                if let Ok(p) = translate_prop(cond, false, &local_env, fn_sigs, modeled, imp) {
+                    then_assums.push(p);
+                }
+                let then_refs: Vec<&str> = then_assums.iter().map(String::as_str).collect();
+                emit_div_nonzero_in_stmts(
+                    f, then_body, params, &local_env, &then_refs, fn_sigs, modeled, imp, div_idx,
+                    theorems, names, expected_decls,
+                )?;
+                let mut else_assums = local_assums.clone();
+                if let Ok(p) = translate_prop(cond, true, &local_env, fn_sigs, modeled, imp) {
+                    else_assums.push(p);
+                }
+                let else_refs: Vec<&str> = else_assums.iter().map(String::as_str).collect();
+                emit_div_nonzero_in_stmts(
+                    f, else_body, params, &local_env, &else_refs, fn_sigs, modeled, imp, div_idx,
+                    theorems, names, expected_decls,
+                )?;
+            }
+            Stmt::Return(Some(e)) | Stmt::Expr(e) => {
+                let refs: Vec<&str> = local_assums.iter().map(String::as_str).collect();
+                emit_div_nonzero_in_expr(
+                    f, e, params, &local_env, &refs, fn_sigs, modeled, imp, div_idx, theorems,
+                    names, expected_decls,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn collect_assigned(stmts: &[Stmt], out: &mut BTreeSet<String>) {
@@ -690,12 +936,12 @@ fn emit_call_obligations_in_stmts(
                 shadow.insert(name.clone());
                 drop_stale_assums(assums, &shadow);
                 if !mutable
-                    && let Ok(val) = translate_val(init, env, fn_sigs, modeled, imp)
-                    && let Ok(val_ty) = ty
-                        .clone()
-                        .map_or_else(|| expr_val_ty(init, env, fn_sigs), Ok)
+                    && let Ok(src_ty) = expr_val_ty(init, env, fn_sigs)
+                    && let val_ty = ty.clone().unwrap_or_else(|| src_ty.clone())
                     && is_modeled_ty(&val_ty)
+                    && let Ok(raw_val) = translate_val(init, env, fn_sigs, modeled, imp)
                 {
+                    let val = narrow_u8_if_needed(raw_val, &val_ty, &src_ty, imp);
                     let mut deps = BTreeSet::new();
                     expr_deps(init, env, &mut deps);
                     env.insert(name.clone(), (val, val_ty, deps));
@@ -849,6 +1095,11 @@ pub fn emit_contracts_antt(prog: &Program) -> Result<VerifiedContracts, String> 
                 env.insert(p.name.clone(), (pv, p.ty.clone(), BTreeSet::new()));
             }
             let mut assums = Vec::new();
+            for p in &f.params {
+                if let Some(bound) = range_bound(&format!("p_{}", p.name), &p.ty) {
+                    assums.push(bound);
+                }
+            }
             for (r, req) in f.requires.iter().enumerate() {
                 if f.name == "main" {
                     // Entry point `main` preconditions must hold unconditionally from empty context.
@@ -865,6 +1116,21 @@ pub fn emit_contracts_antt(prog: &Program) -> Result<VerifiedContracts, String> 
                 }
             }
             let assum_refs: Vec<&str> = assums.iter().map(String::as_str).collect();
+            let mut div_idx = 0usize;
+            emit_div_nonzero_in_stmts(
+                f,
+                &f.body,
+                &params,
+                &env,
+                &assum_refs,
+                &fn_sigs,
+                &modeled,
+                &mut imp,
+                &mut div_idx,
+                &mut theorems,
+                &mut names,
+                &mut expected_decls,
+            )?;
             let call_args: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
             let res_expr = if call_args.is_empty() {
                 fn_sym(&f.name)
@@ -894,6 +1160,13 @@ pub fn emit_contracts_antt(prog: &Program) -> Result<VerifiedContracts, String> 
             }
         }
         let mut assums = Vec::new();
+        for p in &f.params {
+            if let Some(bound) = range_bound(&format!("p_{}", p.name), &p.ty) {
+                let mut deps = BTreeSet::new();
+                deps.insert(p.name.clone());
+                assums.push(Assum { prop: bound, deps });
+            }
+        }
         for (r, req) in f.requires.iter().enumerate() {
             if f.name == "main" {
                 if f.ensures.is_empty() {
@@ -942,14 +1215,22 @@ pub fn emit_contracts_antt(prog: &Program) -> Result<VerifiedContracts, String> 
         body_out.push_str(t);
         body_out.push('\n');
     }
-    let used_imp = Imports::from_emitted(&body_out);
+    let (helper_defs, helper_names) = fixed_width_helpers(&body_out);
+    expected_decls.extend(helper_names);
+    let mut full_body = String::new();
+    for hd in helper_defs {
+        full_body.push_str(&hd);
+        full_body.push('\n');
+    }
+    full_body.push_str(&body_out);
+    let used_imp = Imports::from_emitted(&full_body);
     let mut out = String::new();
     out.push_str("-- Generated by rattle-lite contract verifier (Apache-2.0)\n");
-    out.push_str("-- Model: unbounded Prim.Native.Nat (overflow and div-by-zero traps excluded; `as u8` = `% 256`).\n");
+    out.push_str("-- Model: fixed-width unsigned modular arithmetic (`u64` mod 2^64, `u8` mod 256, `as u8` = `% 256`).\n");
     out.push_str(&used_imp.render());
-    if !body_out.is_empty() {
+    if !full_body.is_empty() {
         out.push('\n');
-        out.push_str(&body_out);
+        out.push_str(&full_body);
     }
 
     Ok(VerifiedContracts {
@@ -1682,5 +1963,95 @@ fn main() -> u8 { return f(true) as u8; }
         assert!(validate_single_report(true, &good.replace("\"declarations\": 0", "\"declarations\": 1"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
         assert!(validate_single_report(true, &good.replace("\"assumed\": []", "\"assumed\": [\"ax\"]"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
         assert!(validate_single_report(true, &good.replace("\"reused_declarations\": 0", "\"reused_declarations\": 1"), "", "RtContracts.Contracts", Some(&["t0".into()])).is_err());
+    }
+
+    #[test]
+    fn milestone_unsigned_zero_minus_one_matches_wrapping_u64() {
+        let bad = r#"
+fn underflow() -> u64
+    ensures { result == 0 }
+{
+    return 0 - 1;
+}
+fn main() -> u8 { return 0; }
+"#;
+        let err = verify_contracts(&parse_program(bad).unwrap())
+            .err()
+            .expect("0 - 1 promising 0 MUST be rejected");
+        assert!(err.contains("rt_fn_underflow_ensures_0"), "{err}");
+
+        let good = r#"
+fn underflow() -> u64
+    ensures { result == (9223372036854775807 + 9223372036854775807 + 1) }
+{
+    return 0 - 1;
+}
+fn max_plus_one() -> u64
+    ensures { result == 0 }
+{
+    return (0 - 1) + 1;
+}
+fn mul_overflow() -> u64
+    ensures { result == 0 }
+{
+    return 4294967296 * 4294967296;
+}
+fn narrow_cast() -> u64
+    ensures { result == 42 }
+{
+    if ((257 as u8) as u64) == 1 {
+        return 42;
+    } else {
+        return 7;
+    }
+}
+fn high_bit_cmp() -> u64
+    ensures { result == 42 }
+{
+    let big: u64 = 9223372036854775807 + 1;
+    if 1 < big {
+        return 42;
+    } else {
+        return 7;
+    }
+}
+fn high_bit_div_rem() -> u64
+    ensures { result == 42 }
+{
+    let big: u64 = 0 - 1;
+    let q: u64 = big / 2;
+    let r: u64 = big % 2;
+    if (q == 9223372036854775807) {
+        if r == 1 {
+            return 42;
+        } else {
+            return 7;
+        }
+    } else {
+        return 8;
+    }
+}
+fn main() -> u8 { return 0; }
+"#;
+        match verify_contracts(&parse_program(good).unwrap()).unwrap() {
+            ContractOutcome::Checked(vc) => assert!(vc.obligations >= 6),
+            other => panic!("expected Checked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_zero_divisor_in_ensured_fn() {
+        let src = r#"
+fn bad_div(a: u64) -> u64
+    ensures { result == 0 }
+{
+    return a / 0;
+}
+fn main() -> u8 { return 0; }
+"#;
+        let err = verify_contracts(&parse_program(src).unwrap())
+            .err()
+            .expect("division by zero must be rejected");
+        assert!(err.contains("div_nonzero"), "{err}");
     }
 }
