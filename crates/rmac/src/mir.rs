@@ -9,9 +9,10 @@
 use crate::arm64::{
     Cond, check_gpr, enc_add_reg_x, enc_add_sp, enc_adr, enc_b, enc_b_cond, enc_bl, enc_cmp_imm_x,
     enc_cmp_reg_x, enc_cset, enc_dmb_ish, enc_ldar_x, enc_ldp_fp_lr, enc_ldr_x_base, enc_ldr_x_sp,
-    enc_mov_reg_x, enc_movk_x, enc_movn_x, enc_movz_x, enc_msub_x, enc_mul_x, enc_ret, enc_sdiv_x,
-    enc_stlr_x, enc_stp_fp_lr, enc_str_x_base, enc_str_x_sp, enc_sub_imm_x, enc_sub_reg_x,
-    enc_sub_sp, enc_svc_darwin, words_to_le_bytes,
+    enc_mask_u8_x, enc_mov_reg_x,
+    enc_movk_x, enc_movn_x, enc_movz_x, enc_msub_x, enc_mul_x, enc_ret, enc_sdiv_x, enc_stlr_x,
+    enc_stp_fp_lr, enc_str_x_base, enc_str_x_sp, enc_sub_imm_x, enc_sub_reg_x, enc_sub_sp,
+    enc_svc_darwin, enc_udiv_x, words_to_le_bytes,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,8 +28,12 @@ pub enum MirOp {
     Mul { dst: usize, lhs: usize, rhs: usize },
     Div { dst: usize, lhs: usize, rhs: usize },
     Rem { dst: usize, lhs: usize, rhs: usize },
+    DivU { dst: usize, lhs: usize, rhs: usize },
+    RemU { dst: usize, lhs: usize, rhs: usize },
     CmpEq { dst: usize, lhs: usize, rhs: usize },
     CmpLt { dst: usize, lhs: usize, rhs: usize },
+    CmpLtU { dst: usize, lhs: usize, rhs: usize },
+    MaskU8 { dst: usize, src: usize },
     StoreSlot { src: usize, slot: usize },
     LoadSlot { dst: usize, slot: usize },
     LoadAt { dst: usize, addr: usize },
@@ -152,6 +157,22 @@ pub fn interpret_mir_with_stdin(
                 }
                 regs[dst] = (regs[lhs] as i64).wrapping_rem(d) as u64;
             }
+            &MirOp::DivU { dst, lhs, rhs } => {
+                phys(dst)?;
+                let d = regs[rhs];
+                if d == 0 {
+                    return Err("division by zero".to_string());
+                }
+                regs[dst] = regs[lhs] / d;
+            }
+            &MirOp::RemU { dst, lhs, rhs } => {
+                phys(dst)?;
+                let d = regs[rhs];
+                if d == 0 {
+                    return Err("remainder by zero".to_string());
+                }
+                regs[dst] = regs[lhs] % d;
+            }
             &MirOp::CmpEq { dst, lhs, rhs } => {
                 phys(dst)?;
                 regs[dst] = u64::from(regs[lhs] == regs[rhs]);
@@ -159,6 +180,14 @@ pub fn interpret_mir_with_stdin(
             &MirOp::CmpLt { dst, lhs, rhs } => {
                 phys(dst)?;
                 regs[dst] = u64::from((regs[lhs] as i64) < (regs[rhs] as i64));
+            }
+            &MirOp::CmpLtU { dst, lhs, rhs } => {
+                phys(dst)?;
+                regs[dst] = u64::from(regs[lhs] < regs[rhs]);
+            }
+            &MirOp::MaskU8 { dst, src } => {
+                phys(dst)?;
+                regs[dst] = regs[src] & 0xFF;
             }
             &MirOp::StoreSlot { src, slot } => {
                 if slot >= stack.len() {
@@ -480,6 +509,17 @@ pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
                 words.push(enc_sdiv_x(9, rn, rm)?);
                 words.push(enc_msub_x(rd, 9, rm, rn)?);
             }
+            &MirOp::DivU { dst, lhs, rhs } => {
+                let (rd, rn, rm) = (phys(dst)?, phys(lhs)?, phys(rhs)?);
+                regs_set.extend([rd, rn, rm]);
+                words.push(enc_udiv_x(rd, rn, rm)?);
+            }
+            &MirOp::RemU { dst, lhs, rhs } => {
+                let (rd, rn, rm) = (phys(dst)?, phys(lhs)?, phys(rhs)?);
+                regs_set.extend([rd, rn, rm, 9]);
+                words.push(enc_udiv_x(9, rn, rm)?);
+                words.push(enc_msub_x(rd, 9, rm, rn)?);
+            }
             &MirOp::CmpEq { dst, lhs, rhs } => {
                 let (rd, rn, rm) = (phys(dst)?, phys(lhs)?, phys(rhs)?);
                 regs_set.extend([rd, rn, rm]);
@@ -491,6 +531,17 @@ pub fn lower_mir_to_arm64(ops: &[MirOp]) -> Result<LoweredMir, String> {
                 regs_set.extend([rd, rn, rm]);
                 words.push(enc_cmp_reg_x(rn, rm)?);
                 words.push(enc_cset(rd, Cond::Lt)?);
+            }
+            &MirOp::CmpLtU { dst, lhs, rhs } => {
+                let (rd, rn, rm) = (phys(dst)?, phys(lhs)?, phys(rhs)?);
+                regs_set.extend([rd, rn, rm]);
+                words.push(enc_cmp_reg_x(rn, rm)?);
+                words.push(enc_cset(rd, Cond::Lo)?);
+            }
+            &MirOp::MaskU8 { dst, src } => {
+                let (rd, rn) = (phys(dst)?, phys(src)?);
+                regs_set.extend([rd, rn]);
+                words.push(enc_mask_u8_x(rd, rn)?);
             }
             &MirOp::StoreSlot { src, slot } => {
                 let rt = phys(src)?;
