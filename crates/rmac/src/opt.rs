@@ -15,12 +15,12 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
     let mut out = Vec::with_capacity(ops.len());
 
     for op in ops {
-        match *op {
-            MirOp::Const { dst, value } => {
+        match op {
+            &MirOp::Const { dst, value } => {
                 consts.insert(dst, value);
                 out.push(op.clone());
             }
-            MirOp::Add { dst, lhs, rhs } => {
+            &MirOp::Add { dst, lhs, rhs } => {
                 if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
                     let val = a.wrapping_add(b);
                     consts.insert(dst, val);
@@ -30,7 +30,7 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
                     out.push(op.clone());
                 }
             }
-            MirOp::Sub { dst, lhs, rhs } => {
+            &MirOp::Sub { dst, lhs, rhs } => {
                 if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
                     let val = a.wrapping_sub(b);
                     consts.insert(dst, val);
@@ -40,7 +40,7 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
                     out.push(op.clone());
                 }
             }
-            MirOp::SubImm { dst, lhs, imm } => {
+            &MirOp::SubImm { dst, lhs, imm } => {
                 if let Some(&a) = consts.get(&lhs) {
                     let val = a.wrapping_sub(imm as u64);
                     consts.insert(dst, val);
@@ -50,7 +50,7 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
                     out.push(op.clone());
                 }
             }
-            MirOp::Mul { dst, lhs, rhs } => {
+            &MirOp::Mul { dst, lhs, rhs } => {
                 if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
                     let val = a.wrapping_mul(b);
                     consts.insert(dst, val);
@@ -60,7 +60,32 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
                     out.push(op.clone());
                 }
             }
-            MirOp::CmpEq { dst, lhs, rhs } => {
+            &MirOp::Div { dst, lhs, rhs } => {
+                // Only fold when divisor is statically non-zero (`OptSoundness.div_nonzero_guard`).
+                if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs))
+                    && (b as i64) != 0
+                {
+                    let val = (a as i64).wrapping_div(b as i64) as u64;
+                    consts.insert(dst, val);
+                    out.push(MirOp::Const { dst, value: val });
+                } else {
+                    consts.remove(&dst);
+                    out.push(op.clone());
+                }
+            }
+            &MirOp::Rem { dst, lhs, rhs } => {
+                if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs))
+                    && (b as i64) != 0
+                {
+                    let val = (a as i64).wrapping_rem(b as i64) as u64;
+                    consts.insert(dst, val);
+                    out.push(MirOp::Const { dst, value: val });
+                } else {
+                    consts.remove(&dst);
+                    out.push(op.clone());
+                }
+            }
+            &MirOp::CmpEq { dst, lhs, rhs } => {
                 if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
                     let val = u64::from(a == b);
                     consts.insert(dst, val);
@@ -70,7 +95,7 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
                     out.push(op.clone());
                 }
             }
-            MirOp::CmpLt { dst, lhs, rhs } => {
+            &MirOp::CmpLt { dst, lhs, rhs } => {
                 if let (Some(&a), Some(&b)) = (consts.get(&lhs), consts.get(&rhs)) {
                     let val = u64::from((a as i64) < (b as i64));
                     consts.insert(dst, val);
@@ -80,16 +105,22 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
                     out.push(op.clone());
                 }
             }
-            MirOp::LoadSlot { dst, .. }
-            | MirOp::MmapAnon { dst, .. }
-            | MirOp::AtomicLoadAcq { dst, .. } => {
+            &MirOp::LoadSlot { dst, .. }
+            | &MirOp::LoadAt { dst, .. }
+            | &MirOp::Read { dst, .. }
+            | &MirOp::MmapAnon { dst, .. }
+            | &MirOp::AtomicLoadAcq { dst, .. } => {
                 consts.remove(&dst);
                 out.push(op.clone());
             }
             MirOp::Label { .. }
             | MirOp::Jump { .. }
+            | MirOp::FnEntry { .. }
+            | MirOp::Call { .. }
+            | MirOp::Ret { .. }
             | MirOp::BranchIfGtImm { .. }
-            | MirOp::BranchIfEqZero { .. } => {
+            | MirOp::BranchIfEqZero { .. }
+            | MirOp::BranchIfLt { .. } => {
                 consts.clear();
                 out.push(op.clone());
             }
@@ -106,8 +137,8 @@ pub fn eliminate_dead_consts(ops: &[MirOp]) -> Vec<MirOp> {
     let mut closed_tail = false; // true after Exit with no intervening branch target
 
     for (i, op) in ops.iter().enumerate().rev() {
-        match *op {
-            MirOp::Const { dst, .. } => {
+        match op {
+            &MirOp::Const { dst, .. } => {
                 let is_live = match live.get(&dst) {
                     Some(&flag) => flag,
                     None => !closed_tail,
@@ -117,44 +148,79 @@ pub fn eliminate_dead_consts(ops: &[MirOp]) -> Vec<MirOp> {
                 }
                 live.insert(dst, false);
             }
-            MirOp::Add { dst, lhs, rhs }
-            | MirOp::Sub { dst, lhs, rhs }
-            | MirOp::Mul { dst, lhs, rhs }
-            | MirOp::CmpEq { dst, lhs, rhs }
-            | MirOp::CmpLt { dst, lhs, rhs } => {
+            &MirOp::Add { dst, lhs, rhs }
+            | &MirOp::Sub { dst, lhs, rhs }
+            | &MirOp::Mul { dst, lhs, rhs }
+            | &MirOp::Div { dst, lhs, rhs }
+            | &MirOp::Rem { dst, lhs, rhs }
+            | &MirOp::CmpEq { dst, lhs, rhs }
+            | &MirOp::CmpLt { dst, lhs, rhs } => {
                 live.insert(dst, false);
                 live.insert(lhs, true);
                 live.insert(rhs, true);
             }
-            MirOp::SubImm { dst, lhs, .. } => {
+            &MirOp::SubImm { dst, lhs, .. } => {
                 live.insert(dst, false);
                 live.insert(lhs, true);
             }
-            MirOp::StoreSlot { src, .. } => {
+            &MirOp::StoreSlot { src, .. } => {
                 live.insert(src, true);
             }
-            MirOp::Exit { src } => {
+            &MirOp::StoreAt { addr, src } => {
+                live.insert(addr, true);
+                live.insert(src, true);
+            }
+            &MirOp::LoadAt { dst, addr } => {
+                live.insert(dst, false);
+                live.insert(addr, true);
+            }
+            &MirOp::Read { addr, dst, .. } => {
+                live.insert(dst, false);
+                live.insert(addr, true);
+            }
+            &MirOp::Exit { src } => {
                 live.clear();
                 live.insert(src, true);
                 closed_tail = true;
             }
-            MirOp::LoadSlot { dst, .. } | MirOp::MmapAnon { dst, .. } => {
+            &MirOp::Ret { src } => {
+                live.clear();
+                live.insert(src, true);
+                closed_tail = true;
+            }
+            MirOp::Call { dst, args, .. } => {
+                live.insert(*dst, false);
+                for &a in args {
+                    live.insert(a, true);
+                }
+            }
+            MirOp::FnEntry { .. } => {
+                live.clear();
+                closed_tail = false;
+            }
+            &MirOp::LoadSlot { dst, .. } | &MirOp::MmapAnon { dst, .. } => {
                 live.insert(dst, false);
             }
-            MirOp::Munmap { addr, .. } => {
+            &MirOp::Munmap { addr, .. } => {
                 live.insert(addr, true);
             }
-            MirOp::AtomicStoreRel { src, addr } => {
+            &MirOp::AtomicStoreRel { src, addr } => {
                 live.insert(src, true);
                 live.insert(addr, true);
             }
-            MirOp::AtomicLoadAcq { dst, addr } => {
+            &MirOp::AtomicLoadAcq { dst, addr } => {
                 live.insert(dst, false);
                 live.insert(addr, true);
             }
-            MirOp::BranchIfGtImm { lhs, .. } | MirOp::BranchIfEqZero { lhs, .. } => {
+            &MirOp::BranchIfGtImm { lhs, .. } | &MirOp::BranchIfEqZero { lhs, .. } => {
                 live.clear();
                 live.insert(lhs, true);
+                closed_tail = false;
+            }
+            &MirOp::BranchIfLt { lhs, rhs, .. } => {
+                live.clear();
+                live.insert(lhs, true);
+                live.insert(rhs, true);
                 closed_tail = false;
             }
             MirOp::Label { .. } | MirOp::Jump { .. } => {
@@ -162,7 +228,7 @@ pub fn eliminate_dead_consts(ops: &[MirOp]) -> Vec<MirOp> {
                 live.clear();
                 closed_tail = false;
             }
-            MirOp::Barrier | MirOp::Write { .. } => {}
+            MirOp::Barrier | MirOp::Write { .. } | MirOp::WriteOwned { .. } => {}
         }
     }
     ops.iter()
@@ -197,5 +263,30 @@ mod tests {
             interpret_mir(FACT5_LOOP_DEMO, 128).unwrap(),
             interpret_mir(&opt, 128).unwrap()
         );
+    }
+
+    #[test]
+    fn folds_div_rem_safely_and_skips_zero() {
+        let prog = [
+            MirOp::Const { dst: 0, value: 47 },
+            MirOp::Const { dst: 1, value: 5 },
+            MirOp::Div { dst: 2, lhs: 0, rhs: 1 },
+            MirOp::Rem { dst: 3, lhs: 0, rhs: 1 },
+            MirOp::Add { dst: 4, lhs: 2, rhs: 3 },
+            MirOp::Exit { src: 4 },
+        ];
+        let opt = optimize_and_dce(&prog);
+        assert_eq!(interpret_mir(&prog, 64).unwrap(), interpret_mir(&opt, 64).unwrap());
+        assert_eq!(interpret_mir(&opt, 64).unwrap().1, 11); // 47/5 + 47%5 = 9 + 2
+
+        let div_zero = [
+            MirOp::Const { dst: 0, value: 10 },
+            MirOp::Const { dst: 1, value: 0 },
+            MirOp::Div { dst: 2, lhs: 0, rhs: 1 },
+            MirOp::Exit { src: 2 },
+        ];
+        let opt_zero = optimize_mir(&div_zero);
+        assert!(opt_zero.iter().any(|op| matches!(op, MirOp::Div { .. })));
+        assert!(interpret_mir(&opt_zero, 64).is_err());
     }
 }
