@@ -122,6 +122,36 @@ Across three fresh-cache pairs, `rmac verify-proofs` with the installed checker 
 
 Both builds matched the installed checker's module reports, step counts and trust results. To audit this revision for skipped checks, run the following separately from timing with `ANTT_BIN` set as above and `jq` installed. Update the expected counts when the project changes.
 
+### Local AnTT optimization pass (fat LTO, `rustc 1.100.1`)
+
+Applying surgical local optimizations in the sibling `rattle/antt` checkout (never pushed upstream) with `lto = "fat"`, `codegen-units = 1`, `overflow-checks = true`, and `antt-appendvec` `debug-assertions = true` intact reduced single-worker full verification below 1.0 s while keeping zero skipped checks, zero reused declarations, zero holes, and zero checker disk writes:
+
+| Workload | Metric | Original | Optimized | Delta |
+|---|---|---:|---:|---:|
+| `antt check --no-cache -j 1 .` (5 alternating pairs) | Wall time (median / min) | 1.185 s / 1.174 s | 0.992 s / 0.986 s | -16.33% |
+| `antt check --no-cache -j 1 .` (5 alternating pairs) | CPU time (median / min) | 1.183 s / 1.171 s | 0.989 s / 0.983 s | -16.35% |
+| `antt check --no-cache -j 1 .` (5 alternating pairs) | Peak RSS (median) | 92.41 MiB | 89.88 MiB | -2.53 MiB |
+| `antt check --no-cache -j 1 .` (`/usr/bin/time -l`) | Instructions retired | 15.11B | 12.01B | -20.50% |
+| `antt check --no-cache -j 1 .` (`/usr/bin/time -l`) | Cycles elapsed | 4.74B | 4.01B | -15.52% |
+| `antt check --no-cache -j 1 .` (`/usr/bin/time -l`) | Peak memory footprint | 70.49 MB | 70.85 MB | +0.36 MB (+0.51%) |
+| `antt check --no-cache -j 1 .` (`wait4`) | Disk block outputs (`oublock`) | 0 | 0 | 0 |
+| `rmac verify-proofs`, fresh cache (3 alternating pairs) | Wall / CPU / peak RSS | 1.183 s / 1.181 s / 93.11 MiB | 0.992 s / 0.989 s / 89.80 MiB | -16.1% / -16.3% / -3.31 MiB |
+
+Key local changes in `rattle/antt`:
+- Eliminated `.@unfolding` `DefBody::Withheld` + `Asked::Pay` splitting in `antt-text/src/door/client.rs`, removing 600+ `Limit::Body` panic unwinds and retries.
+- Reused `part.bytes` directly for checked `Asked::Def` frames (`written_def` / `def_named_in` in `antt-text/src/door/write.rs`) and reused `Door`, `Told`, `nodes`, and scratch buffers across `antt-bytes/src/wire.rs`, `antt-judge/src/door.rs`, `antt-judge/src/load.rs`, `antt-text/src/door/{client,parts,read}.rs`, `antt-values/src/write.rs`, and `antt-values/src/globals/load.rs`.
+- Replaced `RandomState` (SipHash-1-3) in `antt-text/src/hashed.rs` with a per-table seeded fast hasher (`OnceLock` random base XOR `AtomicU64` sequence).
+- Skipped redundant `read_as_asked` passes on multi-module graph files without plugins, un-`use`d `QName` paths, or `its_own_set` tactics (`grind`, `grind_qf`, `omega`), keeping full `read_as_asked` on single-file/IDE entries (`allow_skip = false`).
+- Minor hot-path cleanups in `antt-bytes/src/atoms.rs` (UTF-8 lead-byte checks), `antt-elab/src/ast.rs` (`Set<u32>` instead of `vec![false; n]`), and `antt-judge/src/term.rs` (single `first_over` pass).
+
+The **0.67 s target remains unmet** by ~0.32 s on one core. Post-optimization sampling is flat (no Rust function exceeds ~1.3% of checking samples across `antt_values`, `antt_judge`, `antt_elab`, `antt_refiner`, `antt_tactics`, and `antt_text`), leaving core cubical elaboration, value evaluation, read-back, interning, tactic proof synthesis, and separate kernel checking.
+
+Verification passed on the installed 46 MB binary (total footprint ~655 MB: `rattle-lite` 5.3 MB + `rattle/antt/target/release` 650 MB):
+- `jq` verdict audit: `accepted`, 148 modules, 3,797 declarations admitted, all `kernel_checked` and `elaborated_this_run`, `reused_declarations == 0`, `with_holes == 0`. Report parity against the original binary showed identical `verdict`, `sums`, `counts`, `trust`, `steps.elaboration`, and `steps.generated`; `steps.kernel` and `largest_task.kernel` are higher because single-pass `.@unfolding` checking sums type and body steps instead of taking `max(type, body)`.
+- All six law suites accepted with zero holes, empty `assumed`, and empty `on_trust`.
+- 29/29 Mac tests passed (`rmac`).
+- Modified AnTT crate tests passed: `antt-bytes` (12/12), `antt-judge` (86/86), `antt-text` (162/162 unit + integration + doctests), `antt-values` (37/37 + doctests), and targeted `antt-elab` `read_ahead`/`unused_leaf`/`unfolding` tests (156/156).
+
 ```sh
 "$ANTT_BIN" report --no-cache -j 1 . | jq -e '
   .verdict == "accepted" and .sums.modules == 148 and .sums.admitted == 3797 and
