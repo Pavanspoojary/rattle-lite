@@ -66,6 +66,47 @@ rmac gc "$cache" .
 
 Use a private cache with trusted inputs. Receipts cover the project manifest, local spec contents and paths, check scope, name and configured checker paths. Older ambiguous receipts are ignored. Use a fresh cache after changing mounted libraries, replacing a checker in place or changing what PATH resolves. Keep inputs stable during a check. `gc` removes obsolete digest directories.
 
+## Test on Apple Silicon
+
+Run these from the repository root with the sibling Rattle checkout and its release AnTT binary. The extended test uses the system signing, APFS copy and Seatbelt tools. Ordinary builds and the default test run skip this extra work.
+
+```sh
+export ANTT_BIN="$PWD/../rattle/antt/target/release/antt"
+cargo +stable test --release --locked -j1 --manifest-path crates/rmac/Cargo.toml -- --include-ignored --test-threads=1
+"$ANTT_BIN" check --no-cache -j 1 .
+for law in specs/arm64/ConcurrencyLaws.antt specs/darwin/*Laws.antt specs/mir/OptSoundness.antt specs/std/StdLaws.antt
+do
+    "$ANTT_BIN" report --no-cache "$law" || exit 1
+done
+```
+
+All **29 tests passed** on an Apple M4. The [upstream test instructions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#testing) and [program variants](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/README.md) inform these checks.
+
+| Check | Local evidence |
+|---|---|
+| Programs | Plain and optimized builds of `fib`, `heap_safe` and `core_demo` passed Mach-O inspection and strict signature verification. All six ran under Seatbelt with the expected stdout and exit codes 55, 77 and 42 respectively. |
+| Reproducibility | Two builds of each configuration produced identical signed bytes and AnTT source at the same output path. |
+| Rejections | Both modes rejected `uaf_fail` for use after free and `leak_fail` for a live page. Neither left a binary or proof. |
+| Proof variants | AnTT checked all six generated modules independently. It accepted a harmless comment and rejected a claim that ARM64 instructions occupy five bytes with a type mismatch in `fixed_width_a64`. |
+| Project and laws | 3,797 declarations passed across 148 modules, including 196 in 27 local modules. All six law reports were accepted with zero holes, empty `assumed` and empty `on_trust`. Native Nat answers appeared in three reports. |
+
+Rattle-lite has no self-hosted bootstrap or proof of its Rust compiler. These are local regression and proof checks. Upstream’s Linux/x86 Bazel suite and compiler verdict targets were not run.
+
+## Full verification resource measurements
+
+Both worker counts checked the same 3,797 declarations with caching disabled. The one-worker default keeps the lower CPU and memory use. The two-worker trial reached 0.67 seconds but exceeded both budgets.
+
+| Mac workload | Wall time | CPU time | Peak RSS | Highest sampled CPU | Disk bytes written |
+|---|---:|---:|---:|---:|---:|
+| `rmac verify-proofs`, fresh cache | 1.179 s | 1.177 s | 92.1 MiB | 100.3% | 4,096 |
+| Same command, receipt hit | 2.23 ms | 1.91 ms | 1.83 MiB | Too short to sample | 0 |
+| `antt check --no-cache -j 1 .` | 1.185 s | 1.184 s | 92.4 MiB | 100.0% | 0 |
+| `antt check --no-cache -j 2 .` | 0.656 s | 1.236 s | 119.0 MiB | 202.4% | 0 |
+
+Three alternating trials per row used macOS `wait4` for CPU time and peak RSS and `proc_pid_rusage` for process CPU deltas and disk accounting. Times and RSS are medians. CPU peaks use the highest complete sample at roughly 100 ms intervals, with 100% representing one core. Shorter spikes may be missed. Sampling and worker coordination can put a reading slightly above the worker count.
+
+The driver wrote one 64-byte receipt. macOS charged it 4 KiB of disk output and 20–52 KiB of logical writes on fresh runs. The checker showed zero writes, as did repeated receipt hits. These are per-process OS counters, not physical SSD wear. A receipt hit skips full verification.
+
 ## Apple Silicon comparison
 
 The release compiler shrank from **778,816 to 659,536 bytes** with release symbols stripped. Signed Fibonacci binaries stayed at 16,736 bytes. Each successful check writes one 64-byte receipt on a miss. A hit writes none. Distinct scopes have separate receipts.
@@ -82,7 +123,7 @@ The table compares revision `4b5d032` with this release on the same arm64 Mac an
 
 One checker worker reduces CPU and memory at the cost of about half a second on a project miss. Build differences overlap run-to-run variation. These measurements do not establish a hard ceiling on instantaneous CPU, temporary disk use or physical writes.
 
-All 28 release tests passed. The project check admitted 3,797 declarations across 148 modules. Both generated Fibonacci modules passed separately with 15 declarations each and no holes. Core replay failed on this Mac and did not create a receipt.
+The original 28 release tests passed. The project check admitted 3,797 declarations across 148 modules. Both generated Fibonacci modules passed separately with 15 declarations each and no holes. Core replay failed on this Mac and did not create a receipt.
 
 ## Historical benchmarks and tests
 
@@ -108,7 +149,7 @@ Measured live on Apple Silicon macOS (`arm64`, 10 cores, 16 GiB RAM, `rustc 1.10
 - **macOS Seatbelt negative tests (`4/4` blocked):** file write (`EPERM`), network connect (`EPERM`), `fork()` (`EPERM`), unlisted `execve` (`EPERM`).
 - **AnTT formal proofs:** **27 `RattleMac` modules, 196 declarations admitted, 0 rejected, 0 holes** (`antt check .` in `0.65s`). `antt report --no-cache` on all 6 law modules (`MachOLaws`, `MemoryLaws`, `MoveLaws`, `ConcurrencyLaws`, `OptSoundness`, `StdLaws`) returned `verdict=accepted`, `holes=0`, `assumed=[]`, `on_trust=[]` (with `native_answers=0` on `MoveLaws`, `OptSoundness`, and `StdLaws`). Note: `antt-core --kernel proved` runs on Linux only; macOS checks use `antt check` + `antt report --no-cache`.
 
-## Honest `/100` Scorecard
+## Historical subjective scorecard (not a benchmark)
 
 | Category | Weight | Upstream Rattle | `rattle-lite` |
 |---|---:|---:|---:|
