@@ -168,15 +168,21 @@ fn run() -> Result<i32, String> {
             Ok(out.status.code().unwrap_or(1))
         }
         Some("verify-proofs") => {
-            let root = Path::new(args.get(2).ok_or("usage: rmac verify-proofs <root> <cache_dir> [theorem]")?);
-            let cache = Path::new(args.get(3).ok_or("usage: rmac verify-proofs <root> <cache_dir> [theorem]")?);
-            let theorem = args.get(4).map(String::as_str);
+            let root = Path::new(args.get(2).ok_or("usage: rmac verify-proofs <root> <cache_dir> [theorem | --source name]")?);
+            let cache = Path::new(args.get(3).ok_or("usage: rmac verify-proofs <root> <cache_dir> [theorem | --source name]")?);
+            use verify_antt::Check;
             let antt_bin = std::env::var("ANTT_BIN").unwrap_or_else(|_| "antt".to_string());
             let core_bin = std::env::var("ANTT_CORE_BIN").ok();
-            let rep = verify_antt::verify_project_proofs(root, cache, &antt_bin, core_bin.as_deref(), theorem)?;
+            let check = Check::parse(&args[4..], core_bin.as_deref())?;
+            let rep = verify_antt::verify_project_proofs(root, cache, &antt_bin, check)?;
+            let scope = match check {
+                Check::Project => "project",
+                Check::Core { .. } => "project+core",
+                Check::Source(_) => "source",
+            };
             println!(
-                "verified: cache_hit={} antt_ran={} core_ran={} digest={}",
-                rep.cache_hit, rep.antt_ran, rep.core_ran, rep.digest
+                "verified: cache_hit={} antt_ran={} core_ran={} digest={} scope={scope}",
+                rep.cache_hit, !rep.cache_hit, !rep.cache_hit && matches!(check, Check::Core { .. }), rep.digest
             );
             Ok(0)
         }
