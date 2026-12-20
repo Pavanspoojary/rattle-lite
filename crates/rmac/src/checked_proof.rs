@@ -321,7 +321,8 @@ pub(crate) fn stage_check_and_publish(
 
     let bin_tmp_path = sibling_temp(bin_dst, "rmac-tmp")?;
     let proof_tmp_path = sibling_temp(proof_dst, "rmac-tmp")?;
-    crate::write_exec(&bin_tmp_path, image, sign)?;
+    let sign_id = bin_dst.file_name().and_then(|s| s.to_str());
+    crate::write_exec_with_id(&bin_tmp_path, image, sign, sign_id)?;
     let _bin_tmp = TempFile(bin_tmp_path.clone());
     fs::write(&proof_tmp_path, proof_text)
         .map_err(|e| format!("failed staging proof {}: {e}", proof_tmp_path.display()))?;
