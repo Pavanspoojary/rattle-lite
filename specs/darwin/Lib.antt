@@ -6,3 +6,4 @@ pub mod Proofs
 pub mod Sandbox
 pub mod Memory
 pub mod MemoryLaws
+pub mod MoveLaws
