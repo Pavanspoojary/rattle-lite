@@ -29,7 +29,7 @@ const K: [u32; 64] = [
 
 pub struct Sha256 {
     state: [u32; 8],
-    buf: Vec<u8>,
+    buf: [u8; 64],
     len: u64,
 }
 
@@ -40,22 +40,31 @@ impl Sha256 {
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
             ],
-            buf: Vec::with_capacity(64),
+            buf: [0; 64],
             len: 0,
         }
     }
 
-    pub fn update(&mut self, data: &[u8]) {
+    pub fn update(&mut self, mut data: &[u8]) {
+        let used = (self.len % 64) as usize;
         self.len += data.len() as u64;
-        self.buf.extend_from_slice(data);
-        while self.buf.len() >= 64 {
-            let chunk: [u8; 64] = self.buf[..64].try_into().unwrap();
-            self.compress(&chunk);
-            self.buf.drain(..64);
+        if used != 0 {
+            let n = data.len().min(64 - used);
+            self.buf[used..used + n].copy_from_slice(&data[..n]);
+            if used + n < 64 {
+                return;
+            }
+            Self::compress(&mut self.state, &self.buf);
+            data = &data[n..];
         }
+        let (blocks, tail) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
+        }
+        self.buf[..tail.len()].copy_from_slice(tail);
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let o = i * 4;
@@ -66,7 +75,7 @@ impl Sha256 {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -83,26 +92,25 @@ impl Sha256 {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        for (s, v) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *s = s.wrapping_add(v);
         }
     }
 
     pub fn finalize_hex(mut self) -> String {
-        let bit_len = self.len * 8;
-        self.buf.push(0x80);
-        while (self.buf.len() % 64) != 56 {
-            self.buf.push(0);
+        let used = (self.len % 64) as usize;
+        self.buf[used] = 0x80;
+        self.buf[used + 1..].fill(0);
+        if used >= 56 {
+            Self::compress(&mut self.state, &self.buf);
+            self.buf.fill(0);
         }
-        self.buf.extend_from_slice(&bit_len.to_be_bytes());
-        let rem = self.buf.clone();
-        for chunk in rem.chunks_exact(64) {
-            let block: [u8; 64] = chunk.try_into().unwrap();
-            self.compress(&block);
-        }
+        self.buf[56..].copy_from_slice(&(self.len * 8).to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+        use std::fmt::Write;
         let mut out = String::with_capacity(64);
         for word in self.state {
-            out.push_str(&format!("{word:08x}"));
+            write!(out, "{word:08x}").unwrap();
         }
         out
     }
@@ -207,6 +215,26 @@ mod tests {
             h.finalize_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn sha256_handles_split_blocks_and_two_block_padding() {
+        // FIPS 180-4 test messages, fed at different boundaries.
+        for (input, expected) in [
+            ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+            (concat!("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno",
+                     "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+             "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"),
+        ] {
+            for size in [1, 17, 55, 63, 64, 65, 112] {
+                let mut h = Sha256::new();
+                for chunk in input.as_bytes().chunks(size) {
+                    h.update(chunk);
+                }
+                assert_eq!(h.finalize_hex(), expected);
+            }
+        }
     }
 
     #[test]
