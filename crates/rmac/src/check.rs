@@ -537,6 +537,9 @@ impl<'a> LowerCtx<'a> {
                                 "arg mismatch calling '{name}': got {actual:?}, expected {expected:?}"
                             ));
                         }
+                        if *expected == Ty::U8 && actual != Ty::U8 {
+                            self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
+                        }
                         if *expected == Ty::PageBuf
                             && let Expr::Var(vn) = arg
                         {
