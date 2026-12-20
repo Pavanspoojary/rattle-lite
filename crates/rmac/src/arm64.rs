@@ -34,6 +34,7 @@ const OP_LDR_X_REG: u32 = 0xF860_6800;
 const OP_LDAR_X: u32 = 0xC8DF_FC00;
 const OP_STLR_X: u32 = 0xC89F_FC00;
 const OP_DMB_ISH: u32 = 0xD503_3BBF;
+const OP_AND_MASK_U8_X: u32 = 0x9240_1C00; // AND Xd, Xn, #0xFF (N=1, immr=0, imms=7)
 const OP_CSINC_XZR: u32 = 0x9A9F_07E0; // CSET Xd, cond (with inverted cond)
 const OP_SVC_DARWIN: u32 = 0xD400_1001;
 const OP_RET: u32 = 0xD65F_03C0;
@@ -45,6 +46,10 @@ const OP_ADR: u32 = 0x1000_0000;
 pub enum Cond {
     Eq = 0b0000,
     Ne = 0b0001,
+    Hs = 0b0010, // unsigned >=
+    Lo = 0b0011, // unsigned <
+    Hi = 0b1000, // unsigned >
+    Ls = 0b1001, // unsigned <=
     Ge = 0b1010,
     Lt = 0b1011,
     Gt = 0b1100,
@@ -146,6 +151,12 @@ pub fn enc_udiv_x(rd: u32, rn: u32, rm: u32) -> Result<u32, String> {
     check_gpr(rn)?;
     check_gpr(rm)?;
     Ok(OP_UDIV_X | (rm << 16) | (rn << 5) | rd)
+}
+
+pub fn enc_mask_u8_x(rd: u32, rn: u32) -> Result<u32, String> {
+    check_gpr(rd)?;
+    check_gpr(rn)?;
+    Ok(OP_AND_MASK_U8_X | (rn << 5) | rd)
 }
 
 /// `MSUB Xd, Xn, Xm, Xa` computes `Xa - (Xn * Xm)` (used for remainder after `SDIV`).
@@ -421,6 +432,11 @@ mod tests {
     fn div_rem_and_indexed_memory_match_clang() {
         assert_eq!(enc_sdiv_x(21, 19, 20).unwrap(), 0x9AD4_0E75);
         assert_eq!(enc_udiv_x(21, 19, 20).unwrap(), 0x9AD4_0A75);
+        assert_eq!(enc_mask_u8_x(20, 19).unwrap(), 0x9240_1E74);
+        assert_eq!(enc_cset(20, Cond::Lo).unwrap(), 0x9A9F_27F4);
+        assert_eq!(enc_cset(20, Cond::Hs).unwrap(), 0x9A9F_37F4);
+        assert_eq!(enc_cset(20, Cond::Hi).unwrap(), 0x9A9F_97F4);
+        assert_eq!(enc_cset(20, Cond::Ls).unwrap(), 0x9A9F_87F4);
         assert_eq!(enc_msub_x(22, 21, 20, 19).unwrap(), 0x9B14_CEB6);
         assert_eq!(enc_ldr_x_base(20, 19, 0).unwrap(), 0xF940_0274);
         assert_eq!(enc_str_x_base(20, 19, 0).unwrap(), 0xF900_0274);
