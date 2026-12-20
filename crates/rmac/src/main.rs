@@ -4,6 +4,7 @@
 mod arm64;
 mod cache;
 mod check;
+mod checked_proof;
 mod contracts;
 mod front;
 mod gc;
@@ -160,9 +161,10 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Some("build") => {
-            let src_path = Path::new(args.get(2).ok_or("usage: rmac build <program.rt> <output> [--emit-proof <file.antt>] [--stdlib <dir>] [--opt]")?);
-            let out = Path::new(args.get(3).ok_or("usage: rmac build <program.rt> <output> [--emit-proof <file.antt>] [--stdlib <dir>] [--opt]")?);
+            let src_path = Path::new(args.get(2).ok_or("usage: rmac build <program.rt> <output> [--emit-proof <file.antt> | --checked-proof <file.antt>] [--stdlib <dir>] [--opt]")?);
+            let out = Path::new(args.get(3).ok_or("usage: rmac build <program.rt> <output> [--emit-proof <file.antt> | --checked-proof <file.antt>] [--stdlib <dir>] [--opt]")?);
             let mut proof_path: Option<String> = None;
+            let mut checked_proof_path: Option<String> = None;
             let mut stdlib_dir: Option<String> = None;
             let mut use_opt = false;
             let mut i = 4usize;
@@ -170,6 +172,10 @@ fn run(args: &[String]) -> Result<i32, String> {
                 match args[i].as_str() {
                     "--emit-proof" => {
                         proof_path = Some(args.get(i + 1).ok_or("--emit-proof requires a path")?.clone());
+                        i += 2;
+                    }
+                    "--checked-proof" => {
+                        checked_proof_path = Some(args.get(i + 1).ok_or("--checked-proof requires a path")?.clone());
                         i += 2;
                     }
                     "--stdlib" => {
@@ -182,6 +188,15 @@ fn run(args: &[String]) -> Result<i32, String> {
                     }
                     other => return Err(format!("unknown flag for build: {other}")),
                 }
+            }
+            if proof_path.is_some() && checked_proof_path.is_some() {
+                return Err("use either --emit-proof (unchecked) or --checked-proof, not both".to_string());
+            }
+            if let Some(ref pp) = proof_path {
+                checked_proof::check_non_overlapping(out, Path::new(pp))?;
+            }
+            if let Some(ref cp) = checked_proof_path {
+                checked_proof::check_non_overlapping(out, Path::new(cp))?;
             }
             let src = fs::read_to_string(src_path).map_err(|e| format!("failed reading {}: {e}", src_path.display()))?;
             let user_prog = front::parse_program(&src)?;
@@ -217,21 +232,14 @@ fn run(args: &[String]) -> Result<i32, String> {
             };
             let lowered = mir::lower_mir_to_arm64(&final_ops)?;
             let image = macho::build_macho_arm64(&lowered.code, &lowered.rodata)?;
-            write_exec(out, &image, true)?;
-            if let Some(pp) = proof_path {
-                let p = Path::new(&pp);
-                if let Some(parent) = p.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
+            let format_proof = || {
                 let mut antt = mir::emit_mir_proof_antt(
                     src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("rt_program"),
                     &lowered,
                 );
                 if let contracts::ContractOutcome::Checked(vc) = &verified_contracts {
                     antt.push_str(&format!(
-                        "\n-- contracts verified by AnTT (unbounded Nat model): {} obligation(s)\n",
+                        "\n-- contracts verified by AnTT (modular u64/u8 model): {} obligation(s)\n",
                         vc.obligations
                     ));
                     for thm in &vc.theorems {
@@ -242,8 +250,37 @@ fn run(args: &[String]) -> Result<i32, String> {
                 } else if matches!(verified_contracts, contracts::ContractOutcome::ZeroObligations) {
                     antt.push_str("\n-- contracts: clauses present, 0 reachable obligations checked\n");
                 }
-                fs::write(p, antt).map_err(|e| e.to_string())?;
-                println!("emitted proof source (unchecked): {}", p.display());
+                antt
+            };
+            if let Some(cp) = checked_proof_path {
+                let antt = format_proof();
+                let decls = checked_proof::expected_structural_decls(&lowered);
+                let rep = checked_proof::stage_check_and_publish(
+                    &image,
+                    &antt,
+                    &decls,
+                    out,
+                    Path::new(&cp),
+                    true,
+                )?;
+                println!(
+                    "structural proof checked by AnTT: {} declaration(s) ({} words matched code range)",
+                    rep.proof_decls, rep.matched_words
+                );
+                println!("macho layout: safe={}", rep.macho_safe);
+                println!("signature: valid={}", rep.signature_valid);
+            } else {
+                write_exec(out, &image, true)?;
+                if let Some(pp) = proof_path {
+                    let p = Path::new(&pp);
+                    if let Some(parent) = p.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(p, format_proof()).map_err(|e| e.to_string())?;
+                    println!("emitted proof source (unchecked): {}", p.display());
+                }
             }
             match &verified_contracts {
                 contracts::ContractOutcome::Checked(vc) => {
