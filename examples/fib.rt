@@ -1,0 +1,22 @@
+// Copyright 2026 rattle-lite contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Multi-function recursive Fibonacci exercising AAPCS64 FP/LR + x19..x28 save/restore.
+// fib(10) = 55; prints "fib10-ok\n" and exits 55.
+
+fn fib(n: u64) -> u64
+    requires { n <= 20 }
+{
+    if n <= 1 {
+        return n;
+    } else {
+        return fib(n - 1) + fib(n - 2);
+    }
+}
+
+fn main() -> u8 {
+    let ans: u64 = fib(10);
+    assert(ans == 55);
+    write("fib10-ok\n");
+    return ans as u8;
+}
