@@ -202,12 +202,8 @@ fn run(args: &[String]) -> Result<i32, String> {
             if proof_path.is_some() && checked_proof_path.is_some() {
                 return Err("use either --emit-proof (unchecked) or --checked-proof, not both".to_string());
             }
-            if let Some(ref pp) = proof_path {
-                checked_proof::check_non_overlapping(out, Path::new(pp))?;
-            }
-            if let Some(ref cp) = checked_proof_path {
-                checked_proof::check_non_overlapping(out, Path::new(cp))?;
-            }
+            let active_proof = checked_proof_path.as_deref().or(proof_path.as_deref()).map(Path::new);
+            checked_proof::check_distinct_build_paths(src_path, out, active_proof)?;
             let src = fs::read_to_string(src_path).map_err(|e| format!("failed reading {}: {e}", src_path.display()))?;
             let user_prog = front::parse_program(&src)?;
 
@@ -265,10 +261,11 @@ fn run(args: &[String]) -> Result<i32, String> {
             if let Some(cp) = checked_proof_path {
                 let antt = format_proof();
                 let decls = checked_proof::expected_structural_decls(&lowered);
-                let rep = checked_proof::stage_check_and_publish(
+                let rep = checked_proof::stage_check_and_publish_with_src(
                     &image,
                     &antt,
                     &decls,
+                    Some(src_path),
                     out,
                     Path::new(&cp),
                     true,
