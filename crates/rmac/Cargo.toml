@@ -11,4 +11,5 @@ description = "Zero-dependency ARM64 Mach-O baseline emitter and verifier for ra
 lto = "thin"
 codegen-units = 1
 debug = 0
+strip = "symbols"
 overflow-checks = true
