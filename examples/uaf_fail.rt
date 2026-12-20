@@ -1,0 +1,8 @@
+// Negative compile-time test fixture: MUST be rejected by `check.rs` (use-after-free).
+
+fn main() -> u8 {
+    let p: PageBuf = alloc_page();
+    free_page(p);
+    let x: u64 = load(p);
+    return x as u8;
+}
