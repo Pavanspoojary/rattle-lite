@@ -79,15 +79,15 @@ fn run_check(
             antt.args(["type", "--no-cache", "-j", "1"]).arg(file).arg(name);
         }
         Check::Project => {
-            antt.args(["check", "--no-cache", "-j", "2"]).arg(root);
+            antt.args(["check", "--no-cache", "-j", "1"]).arg(root);
         }
         Check::Core { name, bin } => {
             let cache = std::path::absolute(cache_dir).map_err(|e| e.to_string())?
                 .join(digest).join("antt");
             std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-            antt.args(["check", "-j", "2"]).arg(root).env("ANTT_CACHE_DIR", &cache);
+            antt.args(["check", "-j", "1"]).arg(root).env("ANTT_CACHE_DIR", &cache);
             let mut cmd = Command::new(bin);
-            cmd.args(["--allow-native-ext", "nat", "--show", name]).arg(cache);
+            cmd.args(["-j", "1", "--allow-native-ext", "nat", "--show", name]).arg(cache);
             core = Some(cmd);
         }
     }
