@@ -24,10 +24,12 @@ Low-compute, Apple Silicon (`arm64` / macOS) verified compiler core adapted from
 ## Components (`crates/rmac/`)
 
 - **`front.rs`**: Zero-dep recursive-descent lexer and parser for the `.rt` subset (`fn`, `requires`/`ensures`, `u8`/`u64`/`i64`/`bool`/`()`/`PageBuf`, `let [mut]`, `if`/`else`, `while`, `return`, arithmetic `+ - * / %`, comparisons `== != < <= > >=`, calls, `write`, `read`, `alloc_page`, `free_page`, `store`, `load`, `assert`).
-- **`check.rs`**: Type-checker, reachability-based stdlib merger (`merge_reachable_stdlib`), linear `PageBuf` ownership verifier (`Live | Moved | Freed` rejecting compile-time UAF, double-free, use-after-move, and leaks), MIR lowering, and contract summary extractor.
-- **`arm64.rs`**: Fixed 32-bit AArch64 encoder (`MOVZ`, `MOVN`, `MOVK`, `ADD`/`SUB`, `MUL`, `SDIV`, `UDIV`, `MSUB`, `CMP`, `CSET`, `B`, `BL`, `B.cond`, `STP`/`LDP` FP/LR, `STR`/`LDR` SP-relative/base/indexed, `LDAR`, `STLR`, `DMB ISH`, `ADR`, `SVC #0x80`, `RET`). Hard-blocks Darwin-reserved `x18` and enforces 16-byte `SP`.
-- **`mir.rs`**: Typed MIR with arithmetic, `Div`/`Rem`, `LoadAt`/`StoreAt`, `Read`, `Write`/`WriteOwned`, `MmapAnon`/`Munmap`, atomics, `FnEntry`/`Call`/`Ret` (AAPCS64 callee-saved `x19..x28` + `FP/LR` frames supporting recursion), step-bounded call-stack interpreter, 2-pass lowering, and `.antt` proof emitter.
-- **`opt.rs`**: Single-pass basic-block constant folding and dead-`Const` elimination (`closed_tail`, safe `/ 0` non-folding, conservative across `Call`/`Ret`/`FnEntry`/branches). Folds `add_exit` **11 -> 9**, `fib` **122 -> 120**, `heap_safe` **85 -> 81**, `core_demo` **443 -> 441** A64 words.
+- **`check.rs`**: Type-checker, reachability-based stdlib merger (`merge_reachable_stdlib`), linear `PageBuf` ownership verifier (`Live | Moved | Freed` rejecting compile-time UAF, double-free, use-after-move, and leaks), explicit `MaskU8` narrowing and unsigned `DivU`/`RemU`/`CmpLtU` lowering.
+- **`contracts.rs`**: Fail-closed AnTT contract verifier for pure `.rt` `u8`/`u64`/`bool` functions using modular `u64`/`u8` arithmetic, nonzero-divisor obligations, empty-context `main` preconditions, stale-fact invalidation, minimal used-only imports, and a strict zero-dep `antt report --no-cache` JSON parser.
+- **`checked_proof.rs`**: Stages signed binary (deterministic `codesign -i`) and generated proof source, checks the exact staged proof in an isolated AnTT project, compares `emitted_words` against the signed Mach-O code range, checks layout and `codesign --verify --strict`, rejects overlapping/unwritable outputs, and publishes atomically with rollback.
+- **`arm64.rs`**: Fixed 32-bit AArch64 encoder (`MOVZ`, `MOVN`, `MOVK`, `ADD`/`SUB`, `MUL`, `SDIV`, `UDIV`, `MSUB`, `AND #0xFF`, `CMP`, `CSET` incl. `LO`/`HS`/`HI`/`LS`, `B`, `BL`, `B.cond`, `STP`/`LDP` FP/LR, `STR`/`LDR` SP-relative/base/indexed, `LDAR`, `STLR`, `DMB ISH`, `ADR`, `SVC #0x80`, `RET`). Hard-blocks Darwin-reserved `x18` and enforces 16-byte `SP`.
+- **`mir.rs`**: Typed MIR with signed and unsigned `Div`/`Rem`/`CmpLt`, `MaskU8`, `LoadAt`/`StoreAt`, `Read`, `Write`/`WriteOwned`, `MmapAnon`/`Munmap`, atomics, `FnEntry`/`Call`/`Ret` (AAPCS64 callee-saved `x19..x28` + `FP/LR` frames supporting recursion), step-bounded call-stack interpreter, 2-pass lowering, and `.antt` proof emitter.
+- **`opt.rs`**: Single-pass basic-block constant folding and dead-`Const` elimination (`closed_tail`, safe `/ 0` non-folding across signed and unsigned div/rem, `MaskU8` and `CmpLtU` folding, conservative across `Call`/`Ret`/`FnEntry`/branches). Folds `add_exit` **11 -> 9**, `fib` **123 -> 121**, `heap_safe` **86 -> 82**, `core_demo` **444 -> 442** A64 words.
 - **`macho.rs`**: 16 KiB-aligned 64-bit ARM64 Mach-O writer and verifier (`MH_MAGIC_64`, `CPU_TYPE_ARM64`, `MH_PIE`, `__PAGEZERO` `PROT_NONE`, zero W+X, 16 KiB alignment, `LC_CODE_SIGNATURE`, universal FAT slice parsing).
 - **`cache.rs` / `gc.rs` / `verify_antt.rs`**: Pure-Rust SHA-256 spec digest, digest-safe cache GC, and scoped proof receipts (see the Mac comparison below).
 - **`sandbox.rs`**: Deny-default macOS Seatbelt (`/usr/bin/sandbox-exec`) runner paired with `codesign --force --options=runtime -s -` (Hardened Runtime).
@@ -38,9 +40,10 @@ Low-compute, Apple Silicon (`arm64` / macOS) verified compiler core adapted from
 cargo +stable build --release --manifest-path crates/rmac/Cargo.toml
 export PATH="$PWD/crates/rmac/target/release:$PATH"
 
-rmac build examples/fib.rt ./out_fib --opt --emit-proof ./FibProof.antt
-rmac build examples/heap_safe.rt ./out_heap --opt --emit-proof ./HeapProof.antt
-rmac build examples/core_demo.rt ./out_core --opt --emit-proof ./CoreProof.antt
+rmac build examples/fib.rt ./out_fib --opt --checked-proof ./FibProof.antt
+rmac build examples/fib.rt ./out_fib_unchecked --opt --emit-proof ./FibUnchecked.antt
+rmac build examples/heap_safe.rt ./out_heap --opt --checked-proof ./HeapProof.antt
+rmac build examples/core_demo.rt ./out_core --opt --checked-proof ./CoreProof.antt
 rmac verify ./out_core
 rmac run-sandboxed ./out_core
 
@@ -62,7 +65,22 @@ rmac gc "$cache" .
 - **Named source declaration.** `--source RattleMac.mir.OptSoundness.fold_sound` runs `antt type --no-cache -j 1` on the declaring file and its imports. It checks that file and looks up the admitted name. Use dot-separated ASCII identifiers under `RattleMac`. A source receipt cannot satisfy a project or core request.
 - **Core replay.** A positional theorem requires `ANTT_CORE_BIN`. On a miss both project checking and `antt-core --show` must succeed. The upstream build tested here uses Linux’s `/proc/self/exe` for its module cache and a Linux-only proved kernel. On macOS replay fails without issuing a receipt. There is no automatic fallback.
 - **Executable.** `rmac verify` checks Mach-O layout and signature command presence. Run `codesign --verify --strict ./out_fib` to validate the signature. The Apple Silicon test compares signed instructions at the entry point against ARM64 lowering and compares native output and exit status with the MIR interpreter.
-- **Generated AnTT.** `--emit-proof` writes source. To check it, emit to `specs/FibGenerated.antt` in a scratch copy of the project, add `pub mod FibGenerated` to `specs/Lib.antt`, and run `"$ANTT_BIN" check --no-cache specs/FibGenerated.antt`. The declarations check selected properties such as frame alignment. Contracts remain comments. These checks do not establish end-to-end equivalence of source and executable.
+- **Generated AnTT.** `--emit-proof` writes unchecked source without running AnTT. `--checked-proof` stages the signed binary (using deterministic `codesign -i`) and proof source, runs `antt report --no-cache` in an isolated project copy, validates the exact declaration set and `emitted_words` against the signed Mach-O code range, checks Mach-O layout and `codesign --verify --strict`, and publishes both atomically with rollback. Contracts, structural proof checks, Mach-O layout, and signing are reported separately. These checks do not establish full source-to-binary semantic equivalence.
+
+## Contract Verification & Fixed-Width Model (2026-12-20)
+
+`rmac build` runs AnTT contract verification automatically when any `.rt` function declares `requires` or `ensures`, and fails closed (exit `2`) before writing outputs. No-contract builds launch no checker.
+
+- **Supported clauses:** pure `u8`/`u64`/`bool` functions, immutable `let` bindings, `if`/`else` branches, pure helper calls, `main` preconditions (proved from an empty context), and call-site preconditions with stale-fact invalidation after shadowing, assignments, joins, and loops. Reports distinguish no clauses, zero reachable obligations (never reported as verified), and checked theorems.
+- **Strict report validation:** invokes a single `antt report --no-cache <file>` and parses JSON strictly (zero Cargo deps), rejecting missing binaries, nonzero exit, malformed/duplicate-key/trailing-byte output, wrong module or declaration set, reused declarations, holes, `stopped != null`, non-empty `caught`, and non-empty `assumed`/`on_trust`. Modules emit only used imports.
+- **Fixed-width arithmetic:** unsigned `+`, `-`, `*` wrap explicitly mod `2^64` (`u64`) or `2^8` (`u8`) matching MIR and ARM64. Narrowing to `u8` (`as u8`, `let x: u8`, assignment, return) emits `MirOp::MaskU8` (`AND Xd, Xn, #0xFF`). Unsigned `/`, `%`, and `<`/`>`/`<=`/`>=` use `DivU`/`RemU`/`CmpLtU` (`UDIV`, `MSUB`, `CMP+CSET LO`). Ensured functions must prove divisors nonzero (`div_nonzero_<i>`).
+- **Confirmed failure examples (exit `2`, pre-existing outputs untouched):**
+  - `fn bad() -> u64 ensures { result == 0 } { return 0 - 1; }` rejected (`grind`: `rt_fn_bad ≡ 0` fails under modular `u64_sub`).
+  - `fn main() -> u8 requires { 1 == 2 } { return 0; }` rejected from empty context.
+  - `fn bad_div(a: u64, b: u64) -> u64 ensures { result == 0 } { return a / b; }` rejected (unproved nonzero divisor).
+  - Mutable assignments, `while` loop postconditions without invariants, mixed-width `u8`/`u64` arithmetic, negative literals, signed contracts, and `PageBuf` contracts fail closed.
+  - `ANTT_BIN=/nonexistent/antt` exits `2` without creating output files.
+- **Current limits:** verified contracts cover the pure scalar `.rt` subset only. Full MIR-to-ARM64 translation validation, loop invariants, termination measures, heap/syscall state models, self-hosted compiler bootstrap, and Linux proved-kernel replay remain separate projects.
 
 Use a private cache with trusted inputs. Receipts cover the project manifest, local spec contents and paths, check scope, name and configured checker paths. Older ambiguous receipts are ignored. Use a fresh cache after changing mounted libraries, replacing a checker in place or changing what PATH resolves. Keep inputs stable during a check. `gc` removes obsolete digest directories.
 
@@ -80,15 +98,16 @@ do
 done
 ```
 
-All **29 tests passed** on an Apple M4. The [upstream test instructions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#testing) and [program variants](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/README.md) inform these checks.
+All **46 Mac tests passed** on an Apple M4 (2026-12-20, `rustc 1.100.1`, macOS `27.3`, `lto = "fat"` AnTT checker; total disk `6492` KiB + `666056` KiB ≈ `688.7 MB`). Earlier milestone passed 29 tests before contract verification, fixed-width lowering, and checked proof publishing were added. The [upstream test instructions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#testing) and [program variants](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/README.md) inform these checks.
 
 | Check | Local evidence |
 |---|---|
-| Programs | Plain and optimized builds of `fib`, `heap_safe` and `core_demo` passed Mach-O inspection and strict signature verification. All six ran under Seatbelt with the expected stdout and exit codes 55, 77 and 42 respectively. |
-| Reproducibility | Two builds of each configuration produced identical signed bytes and AnTT source at the same output path. |
-| Rejections | Both modes rejected `uaf_fail` for use after free and `leak_fail` for a live page. Neither left a binary or proof. |
-| Proof variants | AnTT checked all six generated modules independently. It accepted a harmless comment and rejected a claim that ARM64 instructions occupy five bytes with a type mismatch in `fixed_width_a64`. |
-| Project and laws | 3,797 declarations passed across 148 modules, including 196 in 27 local modules. All six law reports were accepted with zero holes, empty `assumed` and empty `on_trust`. Native Nat answers appeared in three reports. |
+| Programs | Both `--emit-proof` (unchecked) and `--checked-proof` builds of `fib`, `heap_safe` and `core_demo` passed Mach-O inspection and strict signature verification. All ran under Seatbelt with expected stdout and exit codes `55`, `77` and `42`. |
+| Reproducibility | Two rebuilds of each configuration at the same output path produced byte-identical signed binaries and AnTT source (deterministic `codesign -i` used when staging `--checked-proof`). |
+| Fixed-width equivalence | `fixed_width_matches_mir_opt_and_native` matched plain MIR, optimized MIR, plain native Mach-O, optimized native Mach-O, and AnTT contracts across `0 - 1`, `max + 1`, `mul` overflow, guarded sub, `((257 as u8) as u64) == 1`, implicit `let b: u8 = 257`, `u8` wrapping, `2^63` unsigned ordering, and high-bit unsigned `div`/`rem`. `AND #0xFF` and `CSET LO/HS/HI/LS` encodings matched `clang`. |
+| Rejections & rollback | Both modes rejected `uaf_fail`, `leak_fail`, `0 - 1` promising `0`, false `main` requirement, zero divisor, and missing `ANTT_BIN` with exit `2` and no partial output (pre-existing files stayed byte-identical). Stage 3 tests rejected corrupted `INSTR_BYTES ≡ 5`, tampered `emitted_words`, unsigned/tampered-signature binaries, overlapping paths, unwritable dirs, and verified rollback on second-rename failure. |
+| Proof variants | AnTT accepted a harmless comment and rejected `INSTR_BYTES ≡ 5` with `TypeMismatch` in `fixed_width_a64`. |
+| Project and laws | 3,797 declarations passed across 148 modules (`1.10 s` wall, `0.97 s` user, `0.03 s` sys, `90.9 MiB` RSS, `70.9 MB` peak footprint, `12.16B` instructions, `0` block outputs). `jq` audit confirmed `accepted`, `elaborated_this_run`, `reused_declarations == 0`, `with_holes == 0`. All six law reports were accepted with zero holes, empty `assumed`, and empty `on_trust` (`native_answers`: `ConcurrencyLaws` 55, `MachOLaws` 18, `MemoryLaws` 31, `MoveLaws`/`OptSoundness`/`StdLaws` 0). |
 
 Rattle-lite has no self-hosted bootstrap or proof of its Rust compiler. These are local regression and proof checks. Upstream’s Linux/x86 Bazel suite and compiler verdict targets were not run.
 
