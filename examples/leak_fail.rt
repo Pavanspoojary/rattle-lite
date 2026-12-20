@@ -1,0 +1,7 @@
+// Negative compile-time test fixture: MUST be rejected by `check.rs` (PageBuf leak).
+
+fn main() -> u8 {
+    let p: PageBuf = alloc_page();
+    store(p, 7);
+    return 0;
+}
