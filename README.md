@@ -107,6 +107,29 @@ Three alternating trials per row used macOS `wait4` for CPU time and peak RSS an
 
 The driver wrote one 64-byte receipt. macOS charged it 4 KiB of disk output and 20–52 KiB of logical writes on fresh runs. The checker showed zero writes, as did repeated receipt hits. These are per-process OS counters, not physical SSD wear. A receipt hit skips full verification.
 
+### M4 checker experiments
+
+On an M4 MacBook Air, we compared the installed release checker with each temporary build, reversing the run order after each pair. The table shows medians for `antt check --no-cache -j 1 .`. All builds stayed near one core and recorded zero disk writes during checking. Build costs are excluded.
+
+| Trial | Pairs | Wall time, installed → trial | CPU time, installed → trial | Peak RSS, installed → trial |
+|---|---:|---:|---:|---:|
+| M4-targeted link with fat LTO | 4 | 1.172 → 1.164 s | 1.171 → 1.163 s | 92.27 → 92.31 MiB |
+| M4 build with changes to identifier handling, integer decoding, export lookup and node allocation | 5 | 1.180 → 1.201 s | 1.180 → 1.201 s | 92.44 → 95.14 MiB |
+
+The first difference was within run-to-run variation. The second build disabled link-time optimization to fit the disk budget, so its results cannot isolate the source changes. Neither build met the 0.67 s target. About two thirds of the checking thread samples were in refinement, including its callees. Reaching 0.67 s on one core would require roughly 43% less CPU time.
+
+Across three fresh-cache pairs, `rmac verify-proofs` with the installed checker took 1.198 s wall and 1.191 s CPU, with 92.4 MiB peak RSS, 100.13% highest sampled CPU and 4,096 bytes of disk output. The modified build took 1.195 s wall and 1.193 s CPU with 95.2 MiB peak RSS and the same disk output. The installed checker remains unchanged.
+
+Both builds matched the installed checker's module reports, step counts and trust results. To audit this revision for skipped checks, run the following separately from timing with `ANTT_BIN` set as above and `jq` installed. Update the expected counts when the project changes.
+
+```sh
+"$ANTT_BIN" report --no-cache -j 1 . | jq -e '
+  .verdict == "accepted" and .sums.modules == 148 and .sums.admitted == 3797 and
+  (.modules | length == 148 and all(.[];
+    .kernel_checked and .elaborated_this_run and
+    .reused_declarations == 0 and .counts.with_holes == 0))'
+```
+
 ## Apple Silicon comparison
 
 The release compiler shrank from **778,816 to 659,536 bytes** with release symbols stripped. Signed Fibonacci binaries stayed at 16,736 bytes. Each successful check writes one 64-byte receipt on a miss. A hit writes none. Distinct scopes have separate receipts.
