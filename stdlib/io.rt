@@ -1,0 +1,16 @@
+// Copyright 2026 rattle-lite contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Minimal Darwin I/O helpers (`SYS_write` / `SYS_exit`).
+
+fn print_ok() -> () {
+    write("ok\n");
+}
+
+fn eprint_fail() -> () {
+    write("fail\n");
+}
+
+fn exit_with(code: u8) -> u8 {
+    return code;
+}
