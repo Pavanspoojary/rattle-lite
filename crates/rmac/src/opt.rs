@@ -131,7 +131,7 @@ pub fn optimize_mir(ops: &[MirOp]) -> Vec<MirOp> {
 }
 
 /// Remove dead `Const` definitions never read before overwrite or program `Exit`.
-pub fn eliminate_dead_consts(ops: &[MirOp]) -> Vec<MirOp> {
+fn eliminate_dead_consts(ops: &mut Vec<MirOp>) {
     let mut keep = vec![true; ops.len()];
     let mut live: BTreeMap<usize, bool> = BTreeMap::new();
     let mut closed_tail = false; // true after Exit with no intervening branch target
@@ -231,15 +231,14 @@ pub fn eliminate_dead_consts(ops: &[MirOp]) -> Vec<MirOp> {
             MirOp::Barrier | MirOp::Write { .. } | MirOp::WriteOwned { .. } => {}
         }
     }
-    ops.iter()
-        .enumerate()
-        .filter(|(i, _)| keep[*i])
-        .map(|(_, op)| op.clone())
-        .collect()
+    let mut keep = keep.into_iter();
+    ops.retain(|_| keep.next().unwrap());
 }
 
 pub fn optimize_and_dce(ops: &[MirOp]) -> Vec<MirOp> {
-    eliminate_dead_consts(&optimize_mir(ops))
+    let mut folded = optimize_mir(ops);
+    eliminate_dead_consts(&mut folded);
+    folded
 }
 
 #[cfg(test)]
