@@ -4,6 +4,7 @@
 mod arm64;
 mod cache;
 mod check;
+mod contracts;
 mod front;
 mod gc;
 mod macho;
@@ -206,7 +207,9 @@ fn run(args: &[String]) -> Result<i32, String> {
                 }
             }
 
-            let checked = check::typecheck_and_lower(&check::merge_reachable_stdlib(user_prog, stdlibs))?;
+            let merged = check::merge_reachable_stdlib(user_prog, stdlibs);
+            let checked = check::typecheck_and_lower(&merged)?;
+            let verified_contracts = contracts::verify_contracts(&merged)?;
             let final_ops = if use_opt {
                 opt::optimize_and_dce(&checked.ops)
             } else {
@@ -226,15 +229,22 @@ fn run(args: &[String]) -> Result<i32, String> {
                     src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("rt_program"),
                     &lowered,
                 );
-                for c in &checked.contract_summary {
-                    antt.push_str("\n-- contract: ");
-                    antt.push_str(c);
-                }
-                if !checked.contract_summary.is_empty() {
-                    antt.push('\n');
+                if let Some(vc) = &verified_contracts {
+                    antt.push_str(&format!(
+                        "\n-- contracts verified by AnTT (unbounded Nat model): {} obligation(s)\n",
+                        vc.obligations
+                    ));
+                    for thm in &vc.theorems {
+                        antt.push_str("--   proved: ");
+                        antt.push_str(thm);
+                        antt.push('\n');
+                    }
                 }
                 fs::write(p, antt).map_err(|e| e.to_string())?;
                 println!("emitted proof source (unchecked): {}", p.display());
+            }
+            if let Some(vc) = &verified_contracts {
+                println!("contracts verified by AnTT: {} obligation(s)", vc.obligations);
             }
             println!(
                 "built: {} ({} bytes, {} A64 words, {} fns)",
