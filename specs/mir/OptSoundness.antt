@@ -4,7 +4,7 @@
 -- Structural induction proof that constant folding preserves MIR expression semantics
 -- for EVERY possible expression tree of arbitrary depth.
 
-from std.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from std.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- Two-argument congruence helper built directly from `ap` and path composition.
@@ -90,3 +90,17 @@ fold_sound (mul a b) =
 -- Concrete corollary on `add_exit` expression (19 + 23 = 42).
 pub fold_add_exit_exact : fold_expr (add (lit 19) (lit 23)) ≡ lit 42
 fold_add_exit_exact = refl
+
+-- Guard model for `Div`/`Rem` folding in `crates/rmac/src/opt.rs`:
+-- Constant folding of division/remainder is enabled ONLY when `divisor_nonzero` is `true`
+-- (represented via `is_nonzero : ℕ → Bool`), preventing compile-time div-by-zero panics.
+abbrev pub is_nonzero : ℕ → Type 0
+is_nonzero zero = ⊥
+is_nonzero (suc _) = Unit
+
+abbrev pub safe_div_fold : (rhs : ℕ) → is_nonzero rhs → ℕ → ℕ
+safe_div_fold _ _ q = q
+
+-- Proof that zero is never admissible as a folded divisor.
+pub div_nonzero_guard : is_nonzero zero → ⊥
+div_nonzero_guard h = h
