@@ -25,7 +25,6 @@ struct VarInfo {
 
 pub struct CheckedProgram {
     pub ops: Vec<MirOp>,
-    pub contract_summary: Vec<String>,
 }
 
 fn is_int(ty: &Ty) -> bool {
@@ -776,7 +775,6 @@ pub fn typecheck_and_lower(prog: &Program) -> Result<CheckedProgram, String> {
     ordered.sort_by_key(|f| fn_ids[&f.name]);
 
     let mut ops = Vec::new();
-    let mut contract_summary = Vec::new();
     let mut next_label = 0usize;
 
     for f in ordered {
@@ -791,7 +789,6 @@ pub fn typecheck_and_lower(prog: &Program) -> Result<CheckedProgram, String> {
             if ty != Ty::Bool {
                 return Err(format!("fn '{}' requires clause must be bool", f.name));
             }
-            contract_summary.push(format!("{}: requires {:?}", f.name, req));
         }
         contract_vars.insert("result".to_string(), f.ret_ty.clone());
         for ens in &f.ensures {
@@ -799,7 +796,6 @@ pub fn typecheck_and_lower(prog: &Program) -> Result<CheckedProgram, String> {
             if ty != Ty::Bool {
                 return Err(format!("fn '{}' ensures clause must be bool", f.name));
             }
-            contract_summary.push(format!("{}: ensures {:?}", f.name, ens));
         }
 
         ops.push(MirOp::FnEntry {
@@ -843,10 +839,7 @@ pub fn typecheck_and_lower(prog: &Program) -> Result<CheckedProgram, String> {
         ops.extend(ctx.ops);
     }
 
-    Ok(CheckedProgram {
-        ops,
-        contract_summary,
-    })
+    Ok(CheckedProgram { ops })
 }
 
 #[cfg(test)]
