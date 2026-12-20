@@ -236,6 +236,9 @@ impl<'a> LowerCtx<'a> {
             Expr::Cast { expr, ty } => {
                 let inner = self.lower_expr(expr)?;
                 if is_int(&inner) && is_int(ty) {
+                    if *ty == Ty::U8 {
+                        self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
+                    }
                     Ok(ty.clone())
                 } else {
                     Err(format!("cannot cast {inner:?} as {ty:?}"))
@@ -256,25 +259,44 @@ impl<'a> LowerCtx<'a> {
                 self.ops.push(MirOp::StoreSlot { src: 0, slot: rhs_tmp });
                 self.ops.push(MirOp::LoadSlot { dst: 0, slot: tmp });
                 self.ops.push(MirOp::LoadSlot { dst: 1, slot: rhs_tmp });
+                let unsigned = matches!(lt, Ty::U8 | Ty::U64) && matches!(rt, Ty::U8 | Ty::U64);
+                let result_u8 = lt == Ty::U8 && rt == Ty::U8;
                 match op {
                     BinOp::Add => {
                         self.ops.push(MirOp::Add { dst: 0, lhs: 0, rhs: 1 });
+                        if result_u8 {
+                            self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
+                        }
                         Ok(lt)
                     }
                     BinOp::Sub => {
                         self.ops.push(MirOp::Sub { dst: 0, lhs: 0, rhs: 1 });
+                        if result_u8 {
+                            self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
+                        }
                         Ok(lt)
                     }
                     BinOp::Mul => {
                         self.ops.push(MirOp::Mul { dst: 0, lhs: 0, rhs: 1 });
+                        if result_u8 {
+                            self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
+                        }
                         Ok(lt)
                     }
                     BinOp::Div => {
-                        self.ops.push(MirOp::Div { dst: 0, lhs: 0, rhs: 1 });
+                        self.ops.push(if unsigned {
+                            MirOp::DivU { dst: 0, lhs: 0, rhs: 1 }
+                        } else {
+                            MirOp::Div { dst: 0, lhs: 0, rhs: 1 }
+                        });
                         Ok(lt)
                     }
                     BinOp::Rem => {
-                        self.ops.push(MirOp::Rem { dst: 0, lhs: 0, rhs: 1 });
+                        self.ops.push(if unsigned {
+                            MirOp::RemU { dst: 0, lhs: 0, rhs: 1 }
+                        } else {
+                            MirOp::Rem { dst: 0, lhs: 0, rhs: 1 }
+                        });
                         Ok(lt)
                     }
                     BinOp::Eq => {
@@ -288,23 +310,39 @@ impl<'a> LowerCtx<'a> {
                         Ok(Ty::Bool)
                     }
                     BinOp::Lt => {
-                        self.ops.push(MirOp::CmpLt { dst: 0, lhs: 0, rhs: 1 });
+                        self.ops.push(if unsigned {
+                            MirOp::CmpLtU { dst: 0, lhs: 0, rhs: 1 }
+                        } else {
+                            MirOp::CmpLt { dst: 0, lhs: 0, rhs: 1 }
+                        });
                         Ok(Ty::Bool)
                     }
                     BinOp::Gt => {
-                        self.ops.push(MirOp::CmpLt { dst: 0, lhs: 1, rhs: 0 });
+                        self.ops.push(if unsigned {
+                            MirOp::CmpLtU { dst: 0, lhs: 1, rhs: 0 }
+                        } else {
+                            MirOp::CmpLt { dst: 0, lhs: 1, rhs: 0 }
+                        });
                         Ok(Ty::Bool)
                     }
                     BinOp::Le => {
                         // a <= b  <=>  !(b < a)
-                        self.ops.push(MirOp::CmpLt { dst: 2, lhs: 1, rhs: 0 });
+                        self.ops.push(if unsigned {
+                            MirOp::CmpLtU { dst: 2, lhs: 1, rhs: 0 }
+                        } else {
+                            MirOp::CmpLt { dst: 2, lhs: 1, rhs: 0 }
+                        });
                         self.ops.push(MirOp::Const { dst: 3, value: 1 });
                         self.ops.push(MirOp::Sub { dst: 0, lhs: 3, rhs: 2 });
                         Ok(Ty::Bool)
                     }
                     BinOp::Ge => {
                         // a >= b  <=>  !(a < b)
-                        self.ops.push(MirOp::CmpLt { dst: 2, lhs: 0, rhs: 1 });
+                        self.ops.push(if unsigned {
+                            MirOp::CmpLtU { dst: 2, lhs: 0, rhs: 1 }
+                        } else {
+                            MirOp::CmpLt { dst: 2, lhs: 0, rhs: 1 }
+                        });
                         self.ops.push(MirOp::Const { dst: 3, value: 1 });
                         self.ops.push(MirOp::Sub { dst: 0, lhs: 3, rhs: 2 });
                         Ok(Ty::Bool)
@@ -560,6 +598,9 @@ impl<'a> LowerCtx<'a> {
                     }
                     None => actual.clone(),
                 };
+                if final_ty == Ty::U8 && actual != Ty::U8 {
+                    self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
+                }
                 if final_ty == Ty::PageBuf
                     && let Expr::Var(vn) = init
                 {
@@ -598,6 +639,9 @@ impl<'a> LowerCtx<'a> {
                         "assign '{name}' mismatch: expected {:?}, got {vt:?}",
                         info.ty
                     ));
+                }
+                if info.ty == Ty::U8 && vt != Ty::U8 {
+                    self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
                 }
                 self.ops.push(MirOp::StoreSlot {
                     src: 0,
@@ -709,6 +753,9 @@ impl<'a> LowerCtx<'a> {
                             "return type mismatch: expected {:?}, got {rt:?}",
                             self.ret_ty
                         ));
+                    }
+                    if self.ret_ty == Ty::U8 && rt != Ty::U8 {
+                        self.ops.push(MirOp::MaskU8 { dst: 0, src: 0 });
                     }
                     if self.ret_ty == Ty::PageBuf
                         && let Expr::Var(vn) = e
